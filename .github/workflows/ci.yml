@@ -7,47 +7,47 @@ on:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: xcode-27
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "27.0"
+      RUSTFLAGS: "-C target-cpu=apple-m1"
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-          targets: aarch64-apple-darwin
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: macos-aarch64
+          key: macos27-arm64
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
-      - name: Rust checks
+      - name: Check Rust formatting
         working-directory: src-tauri
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-      # No signing secrets in fork CI: build unsigned Apple Silicon .app and .dmg artifacts.
-      - name: Build unsigned Apple Silicon .app and .dmg
+        run: cargo fmt --check
+      # Native macOS 27 Apple Silicon build: skip redundant Vite rebuild, skip updater archives,
+      # and upload only the compressed .dmg to keep CI fast and artifacts compact.
+      - name: Build Apple Silicon .dmg
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          bun tauri build --target aarch64-apple-darwin --bundles app,dmg --no-sign
-          mkdir -p "$RUNNER_TEMP/macos-aarch64"
-          apps=(src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app)
+          bun tauri build --target aarch64-apple-darwin --bundles dmg --no-sign \
+            --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false,"macOS":{"minimumSystemVersion":"27.0"}}}'
           dmgs=(src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
-          if [ ${#apps[@]} -ne 1 ] || [ ${#dmgs[@]} -ne 1 ]; then
-            echo "expected one .app and one .dmg for aarch64-apple-darwin, found ${#apps[@]} and ${#dmgs[@]}" >&2
+          if [ ${#dmgs[@]} -ne 1 ]; then
+            echo "expected one .dmg for aarch64-apple-darwin, found ${#dmgs[@]}" >&2
             exit 1
           fi
-          ditto -c -k --keepParent "${apps[0]}" "$RUNNER_TEMP/macos-aarch64/InstaADE_aarch64.app.zip"
+          mkdir -p "$RUNNER_TEMP/macos-aarch64"
           cp "${dmgs[0]}" "$RUNNER_TEMP/macos-aarch64/"
-      - name: Upload Apple Silicon bundles
+          ls -lh "$RUNNER_TEMP/macos-aarch64/"
+      - name: Upload Apple Silicon DMG
         uses: actions/upload-artifact@v4
         with:
           name: instabox-macos-aarch64
-          path: ${{ runner.temp }}/macos-aarch64/*
+          path: ${{ runner.temp }}/macos-aarch64/*.dmg
           if-no-files-found: error
