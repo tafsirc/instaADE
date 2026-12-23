@@ -132,6 +132,7 @@ pub fn run() {
                     .unwrap_or_default()
                     .join("settings.json"),
             )));
+            core.set_account_store(Arc::new(crate::auth::KeyringAccountStore));
             let release = !cfg!(debug_assertions);
             // On macOS 13 and later, a LaunchAgent an older build wrote becomes the app's own
             // login item.
@@ -186,7 +187,7 @@ pub fn run() {
             if gate.on() {
                 let source: t3proxy::hub::ClientSource = {
                     let core = Arc::downgrade(&core);
-                    Arc::new(move || core.upgrade().and_then(|c| c.current_client()))
+                    Arc::new(move |id| core.upgrade().and_then(|c| c.client_for_sandbox(id)))
                 };
                 let hub = t3proxy::Hub::new(
                     t3_proxy_dir,
@@ -270,8 +271,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
             commands::sign_in,
+            commands::sign_in_api_key,
+            commands::cancel_sign_in,
             commands::sign_out,
+            commands::sign_out_account,
             commands::switch_org,
+            commands::select_scope,
             commands::create_sandbox,
             commands::connect_sandbox,
             commands::dismiss_progress,

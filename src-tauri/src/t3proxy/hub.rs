@@ -71,8 +71,8 @@ fn clear_switch_guide_marker(dir: &std::path::Path) {
 pub const ISSUE_TOKEN_SCRIPT: &str = r#"t3 auth session issue --base-dir "$HOME/.t3-instabox/$(cat /etc/machine-id)" --token-only --ttl 3650d --label instaade-proxy"#;
 const ISSUE_TIMEOUT_SECS: u32 = 60;
 
-/// The instabox client of the account signed in now, if any.
-pub type ClientSource = Arc<dyn Fn() -> Option<Client> + Send + Sync>;
+/// The instabox client of the account that owns `id`, if signed in.
+pub type ClientSource = Arc<dyn Fn(&str) -> Option<Client> + Send + Sync>;
 
 /// The proxy's instabox side: reads of the sandbox and `sandbox::ensure_running`.
 pub struct Instabox {
@@ -88,7 +88,7 @@ impl Instabox {
 #[async_trait]
 impl Control for Instabox {
     async fn machine(&self, id: &str) -> Result<Machine, ControlError> {
-        let client = (self.client)().ok_or_else(|| ControlError::Other("signed out".into()))?;
+        let client = (self.client)(id).ok_or_else(|| ControlError::Other("signed out".into()))?;
         client.machine(id).await.map_err(|e| {
             if e.status == 404 {
                 ControlError::Gone
@@ -101,7 +101,7 @@ impl Control for Instabox {
     }
 
     async fn wake(&self, id: &str) -> Result<(), String> {
-        let client = (self.client)().ok_or("You are not signed in")?;
+        let client = (self.client)(id).ok_or("You are not signed in")?;
         crate::sandbox::ensure_running(&client, id)
             .await
             .map(|_| ())
@@ -109,7 +109,7 @@ impl Control for Instabox {
     }
 
     async fn pairing_credential(&self, id: &str) -> Result<String> {
-        let client = (self.client)().context("You are not signed in")?;
+        let client = (self.client)(id).context("You are not signed in")?;
         let r = client
             .exec(
                 id,
@@ -854,7 +854,7 @@ mod tests {
             }
         });
         let client = Client::new(base, Arc::new(Key));
-        Instabox::new(Arc::new(move || Some(client.clone())))
+        Instabox::new(Arc::new(move |_| Some(client.clone())))
     }
 
     #[tokio::test]

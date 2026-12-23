@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
-import { agentSignIn, isBrowserPreview, pause, reinstallT3, resume, switchOrg, T3_DOWNLOAD_URL } from "./api";
+import { agentSignIn, isBrowserPreview, pause, reinstallT3, resume, selectScope, T3_DOWNLOAD_URL } from "./api";
 import type { Agent } from "./api";
 import { AdeMissing } from "./AdeCards";
 import { AdeBadge, adeName, connectedHere, hasAde, localAde } from "./ades";
@@ -19,7 +19,8 @@ import unfold from "./assets/main-view/unfold.svg";
 import NextSteps from "./NextSteps";
 import Progress, { ProgressBar, stepText } from "./Progress";
 import SelectMenu from "./SelectMenu";
-import type { AdeId, AppState, SandboxView } from "./types";
+import type { SelectOption } from "./SelectMenu";
+import type { AccountView, AdeId, AppState, SandboxView } from "./types";
 import { updateOffered } from "./UpdatesSection";
 
 const DASHBOARD_URL = "https://dashboard.instabox.sh/dashboard/machines";
@@ -105,6 +106,11 @@ function Row({ s, state, run, mode, agents, menuOpen, onConnect, onDetails, onCh
             <span className="row-title">
               <span className="name" title={s.name}>{s.name}</span>
               <span className="state">{stateLabel(s.state)}</span>
+              {state.accounts.length > 1 && s.accountLogin && (
+                <span className="sandbox-account-badge" title={`Account: ${s.accountLogin}`}>
+                  {s.accountLogin}
+                </span>
+              )}
             </span>
           </span>
         </button>
@@ -249,18 +255,128 @@ interface Props extends ListActions {
   menuFor: string | null;
   onNew: () => void;
   onSettings: () => void;
+  onAddAccount: () => void;
 }
+
+const SCOPE_ALL = "__all__";
+const SCOPE_ADD = "__add_account__";
 
 export default function SandboxList(props: Props) {
   const { header, showHero = false, state, run, mode, agents, pending, menuFor } = props;
-  const { onNew, onSettings, onConnect } = props;
+  const { onNew, onSettings, onConnect, onAddAccount } = props;
   const offered = updateOffered(state.update);
   const p = state.progress;
   const showPending = p !== null && !state.sandboxes.some((s) => s.id === p.machineId);
   const empty = state.sandboxes.length === 0 && !showPending;
   const missing = mode !== "instabox" && localAde(state, mode)?.version == null;
-  const organization = state.orgs.find((o) => o.id === state.orgId);
-  const workspaceName = organization?.name ?? state.login ?? "Workspace";
+
+  const accounts: AccountView[] = state.accounts.length
+    ? state.accounts
+    : [{
+        id: "acc-1",
+        login: state.login,
+        authMethod: "oauth",
+        expired: false,
+        orgs: state.orgs,
+      }];
+  const selectedAccount = state.selectedAccountId ? accounts.find((a) => a.id === state.selectedAccountId) : undefined;
+  const selectedOrg = selectedAccount
+    ? selectedAccount.orgs.find((o) => o.id === state.orgId)
+    : state.orgs.find((o) => o.id === state.orgId);
+
+  const scopeLabel = state.selectedAccountId === null
+    ? "All Accounts"
+    : state.orgId === null
+      ? (selectedAccount?.login ?? state.login ?? "Account")
+      : (selectedOrg?.name ?? selectedAccount?.login ?? state.login ?? "Workspace");
+
+  const scopeTargets = new Map<string, { accountId: string | null; orgId: string | null }>();
+  const scopeOptions: SelectOption[] = [{ value: SCOPE_ALL, label: "All Accounts", content: <span className="selection-label">All Accounts</span> }];
+  scopeTargets.set(SCOPE_ALL, { accountId: null, orgId: null });
+
+  let scopeValue = SCOPE_ALL;
+  for (const acct of accounts) {
+    const accVal = `acc:${acct.id}`;
+    if (acct.expired) {
+      scopeOptions.push({
+        value: accVal,
+        label: acct.login ?? "Account",
+        disabled: true,
+        content: (
+          <>
+            <span className="selection-label">{acct.login ?? "Account"}</span>
+            <span className="account-badge expired">Expired</span>
+          </>
+        ),
+      });
+      continue;
+    }
+    if (acct.orgs.length > 1) {
+      scopeTargets.set(accVal, { accountId: acct.id, orgId: null });
+      scopeOptions.push({
+        value: accVal,
+        label: acct.login ? `${acct.login} (All)` : "Account (All)",
+        content: (
+          <>
+            <span className="selection-label selection-account-name">{acct.login ?? "Account"}</span>
+            <span className="selection-scope-hint">All</span>
+          </>
+        ),
+      });
+      if (state.selectedAccountId === acct.id && state.orgId === null) scopeValue = accVal;
+      for (const org of acct.orgs) {
+        const orgVal = `org:${acct.id}:${org.id}`;
+        scopeTargets.set(orgVal, { accountId: acct.id, orgId: org.id });
+        scopeOptions.push({
+          value: orgVal,
+          label: org.name,
+          indent: true,
+          content: (
+            <>
+              <span className="plan-badge">{cap(org.tier)}</span>
+              <span className="selection-label">{org.name}</span>
+            </>
+          ),
+        });
+        if (state.selectedAccountId === acct.id && state.orgId === org.id) scopeValue = orgVal;
+      }
+    } else {
+      const org = acct.orgs[0];
+      const val = org ? `org:${acct.id}:${org.id}` : accVal;
+      scopeTargets.set(val, { accountId: acct.id, orgId: org?.id ?? null });
+      const text =
+        accounts.length > 1
+          ? acct.login && org && org.name !== acct.login
+            ? `${acct.login} · ${org.name}`
+            : (acct.login ?? org?.name ?? "Account")
+          : (org?.name ?? acct.login ?? "Workspace");
+      scopeOptions.push({
+        value: val,
+        label: text,
+        content: (
+          <>
+            {org && <span className="plan-badge">{cap(org.tier)}</span>}
+            <span className="selection-label">{text}</span>
+          </>
+        ),
+      });
+      if (state.selectedAccountId === acct.id && (state.orgId === (org?.id ?? null) || state.orgId === null)) {
+        scopeValue = val;
+      }
+    }
+  }
+  scopeOptions.push({ value: "__sep__", label: "", kind: "separator" });
+  scopeOptions.push({
+    value: SCOPE_ADD,
+    label: "Add account",
+    kind: "action",
+    content: (
+      <>
+        <Plus />
+        <span className="selection-label">Add account</span>
+      </>
+    ),
+  });
   const heading = !empty && (
     <div className="list-head">
       <div className="list-heading">
@@ -313,24 +429,19 @@ export default function SandboxList(props: Props) {
         <SelectMenu
           className="workspace-picker"
           label="Workspace"
-          value={state.orgId ?? ""}
+          value={scopeValue}
           above
-          disabled={state.orgs.length < 2}
           onChange={(value) => {
-            void run(() => switchOrg(value));
+            if (value === SCOPE_ADD) {
+              onAddAccount();
+              return;
+            }
+            const target = scopeTargets.get(value);
+            if (target) void run(() => selectScope(target.accountId, target.orgId));
           }}
-          options={state.orgs.map((org) => ({
-            value: org.id,
-            label: org.name,
-            content: (
-              <>
-                <span className="plan-badge">{cap(org.tier)}</span>
-                <span className="selection-label">{org.name}</span>
-              </>
-            ),
-          }))}
+          options={scopeOptions}
         >
-          <span className="workspace-name">{workspaceName}</span>
+          <span className="workspace-name">{scopeLabel}</span>
           <img src={unfold} alt="" />
         </SelectMenu>
         <div className="workspace-actions">

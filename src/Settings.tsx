@@ -1,10 +1,11 @@
-import { setStartAtLogin, signOut } from "./api";
+import { setStartAtLogin, signOut, signOutAccount } from "./api";
 import { isConnected, orbsProvider } from "./AmpOrbs";
 import { CheckAdesButton } from "./AdeCards";
 import { AdeBadge, COMING_SOON, terminalApp } from "./ades";
 import { cap, thisComputer } from "./common";
 import type { Run } from "./common";
-import type { AppState } from "./types";
+import { Plus } from "./icons";
+import type { AccountView, AppState } from "./types";
 import UpdatesSection from "./UpdatesSection";
 
 /** One line on Amp orbs in the selected workspace. */
@@ -16,28 +17,67 @@ function orbsSummary(state: AppState): string {
 }
 
 /** Settings. The organization is picked in the list's footer. */
-export default function Settings({ state, run, onOrbs }: { state: AppState; run: Run; onOrbs: () => void }) {
-  const name = state.login ?? "Signed in";
-  const initials = name.trim().charAt(0).toUpperCase();
+export default function Settings({
+  state,
+  run,
+  onOrbs,
+  onAddAccount,
+}: {
+  state: AppState;
+  run: Run;
+  onOrbs: () => void;
+  onAddAccount: () => void;
+}) {
+  const accounts: AccountView[] = state.accounts.length
+    ? state.accounts
+    : state.login
+      ? [{ id: "acc-1", login: state.login, authMethod: "oauth", expired: false, orgs: state.orgs }]
+      : [];
+  const multiple = accounts.length > 1;
 
   return (
     <div className="scroll settings-view">
       <div className="stack">
         <section className="section">
-          <h2 className="section-label">Account</h2>
+          <h2 className="section-label">{multiple ? "Accounts" : "Account"}</h2>
           <div className="group">
-            <div className="group-row account-profile">
-              <span className="account-avatar" aria-hidden="true">
-                {initials}
-              </span>
-              <div className="account-identity">
-                <span className="account-name" title={name}>
-                  {name}
-                </span>
-              </div>
-              <button className="btn account-sign-out" onClick={() => run(() => signOut())}>
-                Sign out
+            {accounts.map((acct) => {
+              const name = acct.login ?? "Signed in";
+              const initials = name.trim().charAt(0).toUpperCase() || "?";
+              return (
+                <div key={acct.id} className="group-row account-profile">
+                  <span className="account-avatar" aria-hidden="true">
+                    {initials}
+                  </span>
+                  <div className="account-identity">
+                    <span className="account-name" title={name}>
+                      {name}
+                    </span>
+                    <div className="account-badges">
+                      <span className="account-badge">{acct.authMethod === "apiKey" ? "API key" : "OAuth"}</span>
+                      {acct.expired && <span className="account-badge expired">Expired</span>}
+                    </div>
+                  </div>
+                  <button
+                    className="btn account-sign-out"
+                    aria-label={multiple ? `Sign out ${name}` : "Sign out"}
+                    onClick={() => run(() => (multiple ? signOutAccount(acct.id) : signOut()))}
+                  >
+                    Sign out
+                  </button>
+                </div>
+              );
+            })}
+            <div className="group-row account-actions">
+              <button type="button" className="btn sm account-add-btn" onClick={onAddAccount}>
+                <Plus />
+                Add account
               </button>
+              {multiple && (
+                <button type="button" className="btn sm text red" onClick={() => run(() => signOut())}>
+                  Sign out all
+                </button>
+              )}
             </div>
           </div>
         </section>

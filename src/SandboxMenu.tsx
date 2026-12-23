@@ -4,7 +4,7 @@ import { openSsh, pairAgain, pause, reinstallT3, resize, resume, setAutoSleep, s
 import { adeName, hasAde, pairs } from "./ades";
 import type { Mode } from "./ades";
 import { threadUrl } from "./AmpOrbs";
-import { BUSY, copyText, isAsleep, isFree, openExternal } from "./common";
+import { BUSY, copyText, isAsleep, isFree, openExternal, sandboxScope } from "./common";
 import type { Run } from "./common";
 import { Check, ChevronDown, ChevronRight } from "./icons";
 import type { AdeId, AppState, SandboxView } from "./types";
@@ -127,7 +127,8 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
   };
 
   const busy = BUSY.includes(s.state);
-  const free = isFree(s, state.tier);
+  const scope = sandboxScope(state, s);
+  const free = isFree(s, scope.tier);
   // Plain Instabox has no ADE actions. T3 pairs from this computer: Pair again and Reinstall
   // need that pairing; cmux has neither.
   // Amp runs the sandboxes of Amp orbs: no ADE, power, size, auto sleep or delete here.
@@ -209,7 +210,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
           <p id={hint} className="menu-hint">
             Restarts the sandbox
           </p>
-          {state.sizes.map((z) => {
+          {scope.sizes.map((z) => {
             const on = z.label === s.size;
             return (
               <button
@@ -230,7 +231,7 @@ export default function SandboxMenu({ s, state, run, mode, anchor, container, on
       {!s.role && subItem("sleep", "Auto sleep", s.autoSleep.label)}
       {sub === "sleep" && (
         <div role="group" aria-label="Auto sleep choices" className="menu-sub">
-          {state.sleepChoices.map((c) => {
+          {scope.sleepChoices.map((c) => {
             const on = c.seconds === s.autoSleep.seconds;
             return (
               <button

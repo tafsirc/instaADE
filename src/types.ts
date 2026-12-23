@@ -33,11 +33,25 @@ export interface ErrorView {
   code?: string;
 }
 
+export type AuthMethod = "oauth" | "apiKey";
+
 export interface OrgView {
   id: string;
   name: string;
   tier: string;
   personal: boolean;
+  sizes: SizeChoice[];
+  sleepChoices: SleepChoice[];
+  snapshots: SnapshotView[];
+  orbsAllowed: boolean;
+}
+
+export interface AccountView {
+  id: string;
+  login: string | null;
+  authMethod: AuthMethod;
+  expired: boolean;
+  orgs: OrgView[];
 }
 
 /** A sandbox of Amp orbs: the always-on provider, or an orb that runs one Amp thread. */
@@ -63,6 +77,11 @@ export interface SandboxView {
   desktopBehind: boolean;
   /** Amp orbs' provider or one of its orbs: Amp runs it, no ADE connects to it. */
   role: SandboxRole | null;
+  /** Account slot id and login that provided this view, plus its workspace id and name. */
+  accountId: string;
+  accountLogin: string | null;
+  orgId: string;
+  orgName: string;
 }
 
 export interface SizeChoice {
@@ -283,6 +302,8 @@ export interface AppState {
   starting: boolean;
   login: string | null;
   signInCode: string | null;
+  accounts: AccountView[];
+  selectedAccountId: string | null;
   orgs: OrgView[];
   orgId: string | null;
   tier: string;

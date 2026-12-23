@@ -649,6 +649,10 @@ impl<S: SshTokenStore> SshTokenStore for SyncedStore<S> {
         self.inner.save(id, kind, token)
     }
 
+    fn remove_tokens(&self, ids: &[String]) -> std::result::Result<(), String> {
+        self.inner.remove_tokens(ids)
+    }
+
     fn clear_all(&self) -> std::result::Result<(), String> {
         self.inner.clear_all()
     }

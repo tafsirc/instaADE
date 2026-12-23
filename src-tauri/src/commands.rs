@@ -35,8 +35,23 @@ pub async fn sign_in(core: Shared<'_>, provider: String) -> Res<()> {
 }
 
 #[tauri::command]
+pub async fn sign_in_api_key(core: Shared<'_>, key: String) -> Res<()> {
+    core.inner().clone().sign_in_api_key(&key).await
+}
+
+#[tauri::command]
+pub fn cancel_sign_in(core: Shared<'_>) {
+    core.cancel_sign_in();
+}
+
+#[tauri::command]
 pub async fn sign_out(core: Shared<'_>) -> Res<()> {
     core.sign_out().await
+}
+
+#[tauri::command]
+pub async fn sign_out_account(core: Shared<'_>, id: String) -> Res<()> {
+    core.sign_out_account(&id).await
 }
 
 #[tauri::command]
@@ -45,7 +60,16 @@ pub fn switch_org(core: Shared<'_>, org_id: String) -> Res<()> {
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+pub fn select_scope(
+    core: Shared<'_>,
+    account_id: Option<String>,
+    org_id: Option<String>,
+) -> Res<()> {
+    core.select_scope(account_id.as_deref(), org_id.as_deref())
+}
+
+#[tauri::command]
+#[allow(non_snake_case, clippy::too_many_arguments)]
 pub async fn create_sandbox(
     core: Shared<'_>,
     name: String,
@@ -54,6 +78,8 @@ pub async fn create_sandbox(
     memMiB: u32,
     auto_suspend_after_seconds: Option<i64>,
     ade: Option<Ade>,
+    account_id: Option<String>,
+    org_id: Option<String>,
 ) -> Res<()> {
     core.inner()
         .clone()
@@ -64,6 +90,8 @@ pub async fn create_sandbox(
             mem_mib: memMiB,
             auto_suspend_after_seconds,
             ade,
+            account_id,
+            org_id,
         })
         .await
 }

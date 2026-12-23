@@ -3,7 +3,7 @@ import type { FormEvent } from "react";
 import type { createSandbox } from "./api";
 import { adeName, inTerminal, terminalApp } from "./ades";
 import type { Mode } from "./ades";
-import { thisComputer } from "./common";
+import { cap, thisComputer } from "./common";
 import type { Run } from "./common";
 import Progress from "./Progress";
 import type { AdeId, AppState, SandboxView, SleepChoice } from "./types";
@@ -60,10 +60,13 @@ const cols = (n: number) => ({ gridTemplateColumns: `repeat(${n <= 3 ? Math.max(
 
 export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBack }: Props) {
   const info = setupText(state, mode);
-  const free = state.tier === "free";
   const fromId = useId();
   const sizeId = useId();
+  const accountElId = useId();
+  const workspaceElId = useId();
   const [name, setName] = useState("");
+  const [pickedAccountId, setPickedAccountId] = useState(() => state.selectedAccountId ?? "");
+  const [pickedOrgId, setPickedOrgId] = useState(() => state.orgId ?? "");
   const [fromSnapshot, setFromSnapshot] = useState(false);
   // What the user picked. Until then (or once it leaves the list) the default applies:
   // the first ready snapshot, the plan's first size, the default auto sleep.
@@ -71,10 +74,30 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
   const [pickedSize, setPickedSize] = useState("");
   const [pickedSleep, setPickedSleep] = useState<number | null>(null);
 
-  const snapshotId = state.snapshots.some((s) => s.id === pickedSnapshot) ? pickedSnapshot : (state.snapshots[0]?.id ?? "");
-  const size = state.sizes.find((z) => z.label === pickedSize) ?? state.sizes[0];
+  const activeAccounts = state.accounts.filter((a) => !a.expired);
+  const account = activeAccounts.find((a) => a.id === pickedAccountId) ?? activeAccounts[0];
+  const accountOrgs = account?.orgs ?? state.orgs;
+  const org =
+    accountOrgs.find((o) => o.id === pickedOrgId) ??
+    (account?.id === state.selectedAccountId && state.orgId
+      ? accountOrgs.find((o) => o.id === state.orgId)
+      : undefined) ??
+    accountOrgs[0];
+
+  const focusedScope =
+    state.accounts.length === 0 ||
+    (state.selectedAccountId === (account?.id ?? null) && state.orgId === (org?.id ?? null));
+
+  const tier = focusedScope ? state.tier : (org?.tier ?? state.tier);
+  const sizes = focusedScope ? state.sizes : (org?.sizes ?? state.sizes);
+  const sleepChoices = focusedScope ? state.sleepChoices : (org?.sleepChoices ?? state.sleepChoices);
+  const snapshots = focusedScope ? state.snapshots : (org?.snapshots ?? state.snapshots);
+
+  const free = tier === "free";
+  const snapshotId = snapshots.some((s) => s.id === pickedSnapshot) ? pickedSnapshot : (snapshots[0]?.id ?? "");
+  const size = sizes.find((z) => z.label === pickedSize) ?? sizes[0];
   const sleep =
-    pickedSleep !== null && state.sleepChoices.some((c) => c.seconds === pickedSleep) ? pickedSleep : defaultSleep(state.sleepChoices);
+    pickedSleep !== null && sleepChoices.some((c) => c.seconds === pickedSleep) ? pickedSleep : defaultSleep(sleepChoices);
   const working = state.progress !== null && state.progress.step !== "done" && !state.progress.error;
   // A failed create left a sandbox: offer only Retry on it (or Dismiss), not a second one.
   const failedWithSandbox = !!state.progress?.machineId && !!state.progress.error;
@@ -88,27 +111,83 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
     (free || size !== undefined) &&
     (!fromSnapshot || snapshotId !== "");
 
+  const explicitTarget =
+    activeAccounts.length > 1 ||
+    accountOrgs.length > 1 ||
+    state.selectedAccountId === null ||
+    (account !== undefined && account.id !== state.selectedAccountId) ||
+    (org !== undefined && org.id !== state.orgId);
+
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!canCreate) return;
     // The free plan fixes size and sleep, so the app sends the plan's values.
-    onCreate(
-      {
-        name: newName,
-        snapshotId: fromSnapshot ? snapshotId : undefined,
-        vcpus: free ? 4 : size.vcpus,
-        memMiB: free ? 8192 : size.memMiB,
-        autoSuspendAfterSeconds: free ? 1800 : sleep,
-        ade: mode === "instabox" ? undefined : mode,
-      },
-      free ? FREE_SIZE : size.label,
-    );
+    const args: CreateArgs = {
+      name: newName,
+      snapshotId: fromSnapshot ? snapshotId : undefined,
+      vcpus: free ? 4 : size.vcpus,
+      memMiB: free ? 8192 : size.memMiB,
+      autoSuspendAfterSeconds: free ? 1800 : sleep,
+      ade: mode === "instabox" ? undefined : mode,
+    };
+    if (explicitTarget) {
+      if (account?.id) args.accountId = account.id;
+      if (org?.id) args.orgId = org.id;
+    }
+    onCreate(args, free ? FREE_SIZE : size.label);
   };
 
   return (
     <form className="view-form" onSubmit={submit}>
       <div className="scroll">
         <div className="stack">
+          {activeAccounts.length > 1 && (
+            <div className="field">
+              <div className="inline-field">
+                <label htmlFor={accountElId} className="section-label">
+                  Account
+                </label>
+                <select
+                  id={accountElId}
+                  className="select"
+                  value={account?.id ?? ""}
+                  onChange={(e) => {
+                    setPickedAccountId(e.target.value);
+                    setPickedOrgId("");
+                  }}
+                >
+                  {activeAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.login ?? a.id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          {(activeAccounts.length > 1 || accountOrgs.length > 1) && (
+            <div className="field">
+              <div className="inline-field">
+                <label htmlFor={workspaceElId} className="section-label">
+                  Workspace
+                </label>
+                <select
+                  id={workspaceElId}
+                  className="select"
+                  value={org?.id ?? ""}
+                  onChange={(e) => setPickedOrgId(e.target.value)}
+                >
+                  {accountOrgs.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name} ({cap(o.tier)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
           <div className="field">
             <label htmlFor="sb-name" className="section-label">
               Name
@@ -124,13 +203,13 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
               <button type="button" aria-pressed={!fromSnapshot} onClick={() => setFromSnapshot(false)}>
                 Standard Linux
               </button>
-              <button type="button" aria-pressed={fromSnapshot} disabled={state.snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
+              <button type="button" aria-pressed={fromSnapshot} disabled={snapshots.length === 0} onClick={() => setFromSnapshot(true)}>
                 My snapshot
               </button>
             </div>
             {fromSnapshot && (
               <select aria-label="Snapshot" className="select wide" value={snapshotId} onChange={(e) => setPickedSnapshot(e.target.value)}>
-                {state.snapshots.map((s) => (
+                {snapshots.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
                   </option>
@@ -143,13 +222,13 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
             <span id={sizeId} className="section-label">
               Size
             </span>
-            <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : state.sizes.length)}>
+            <div className="seg" role="group" aria-labelledby={sizeId} style={cols(free ? 1 : sizes.length)}>
               {free ? (
                 <button type="button" aria-pressed={true} disabled>
                   {FREE_SIZE}
                 </button>
               ) : (
-                state.sizes.map((z) => (
+                sizes.map((z) => (
                   <button type="button" key={z.label} aria-pressed={z.label === size?.label} onClick={() => setPickedSize(z.label)}>
                     {z.label}
                   </button>
@@ -173,7 +252,7 @@ export default function NewSandbox({ state, run, mode, onConnect, onCreate, onBa
                 {free ? (
                   <option value="free">After 30 min</option>
                 ) : (
-                  state.sleepChoices.map((s) => (
+                  sleepChoices.map((s) => (
                     <option key={s.seconds} value={s.seconds}>
                       {s.label}
                     </option>

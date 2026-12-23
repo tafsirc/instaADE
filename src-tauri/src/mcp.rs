@@ -251,6 +251,18 @@ pub async fn add(
     gate: Arc<dyn Gate>,
 ) -> Result<()> {
     let api_key_session = std::env::var("INSTABOX_API_KEY").is_ok_and(|k| !k.is_empty());
+    add_with_session(api, url, home, client, keys, api_key_session, gate).await
+}
+
+pub async fn add_with_session(
+    api: &Client,
+    url: &str,
+    home: &Path,
+    client: McpClient,
+    keys: Arc<dyn KeyStore>,
+    api_key_session: bool,
+    gate: Arc<dyn Gate>,
+) -> Result<()> {
     add_with(
         api,
         url,

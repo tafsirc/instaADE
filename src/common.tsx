@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { openUrl } from "./api";
 import type { Agent } from "./api";
-import type { SandboxView, ViewState } from "./types";
+import type { AppState, OrgView, SandboxView, ViewState } from "./types";
 
 /** Runs a command; a failure shows in the app. Resolves true when the command succeeded. */
 export type Run = (f: () => Promise<unknown>) => Promise<boolean>;
@@ -35,6 +35,28 @@ export const isAsleep = (s: SandboxView) => s.state === "paused" || s.state === 
 
 /** The free plan fixes size and auto sleep. */
 export const isFree = (s: SandboxView, tier: string) => s.free || tier === "free";
+
+/** Resolves the sandbox's owning workspace tier, sizes, sleep choices, and snapshots when viewing
+ * across accounts ("All Accounts") or another workspace, while using top-level `state` fields
+ * when directly focused on that workspace. */
+export function sandboxScope(
+  state: AppState,
+  s: SandboxView,
+): Pick<OrgView, "tier" | "sizes" | "sleepChoices" | "snapshots" | "orbsAllowed"> {
+  const focused = state.selectedAccountId === s.accountId && state.orgId === s.orgId;
+  if (!focused && state.accounts.length > 0) {
+    const acct = state.accounts.find((a) => a.id === s.accountId);
+    const org = acct?.orgs.find((o) => o.id === s.orgId);
+    if (org) return org;
+  }
+  return {
+    tier: state.tier,
+    sizes: state.sizes,
+    sleepChoices: state.sleepChoices,
+    snapshots: state.snapshots,
+    orbsAllowed: state.orbs.allowed,
+  };
+}
 
 export function StateDot({ state }: { state: ViewState }) {
   return <span className={`dot ${state}`} aria-hidden="true" />;

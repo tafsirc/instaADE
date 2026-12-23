@@ -124,6 +124,11 @@ pub struct SandboxView {
     pub desktop_behind: bool,
     /// Amp orbs' provider or one of its orbs. Such a sandbox is never an ADE's.
     pub role: Option<crate::orbs::Role>,
+    /// Account slot id and login that provided this view, plus its workspace id and name.
+    pub account_id: String,
+    pub account_login: Option<String>,
+    pub org_id: String,
+    pub org_name: String,
 }
 
 pub fn view_state(state: &str) -> ViewState {
@@ -205,6 +210,10 @@ pub fn view(m: &Machine, now: DateTime<Utc>) -> SandboxView {
         update_pending: false,
         desktop_behind: false,
         role: crate::orbs::role(&m.metadata),
+        account_id: String::new(),
+        account_login: None,
+        org_id: m.org_id.clone(),
+        org_name: String::new(),
     }
 }
 

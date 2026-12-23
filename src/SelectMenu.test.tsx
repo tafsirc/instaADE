@@ -43,3 +43,36 @@ test('outside clicks dismiss without selecting and disabled triggers stay closed
   await userEvent.click(disabled.trigger);
   expect(screen.queryByRole('listbox')).toBeNull();
 });
+
+test('skips separators, headers, and disabled options in keyboard nav and triggers action options', async () => {
+  const change = vi.fn();
+  render(
+    <div className="popover">
+      <SelectMenu
+        label="Workspace"
+        value="org-1"
+        className="workspace-picker"
+        onChange={change}
+        options={[
+          { value: 'all', label: 'All Accounts' },
+          { value: 'hdr', label: 'alex', kind: 'header' },
+          { value: 'org-1', label: 'acme', indent: true },
+          { value: 'exp', label: 'old-user', disabled: true },
+          { value: 'sep', label: '', kind: 'separator' },
+          { value: 'add', label: 'Add account', kind: 'action' },
+        ]}
+      >
+        acme
+      </SelectMenu>
+    </div>,
+  );
+  const trigger = screen.getByRole('combobox');
+  trigger.focus();
+  await userEvent.keyboard('{ArrowDown}');
+  expect(screen.getByRole('separator')).toBeTruthy();
+  expect(screen.getByRole('option', { name: 'old-user' }).getAttribute('aria-disabled')).toBe('true');
+  // ArrowDown from 'acme' skips disabled 'old-user' and separator, landing on 'Add account'.
+  await userEvent.keyboard('{ArrowDown}{Enter}');
+  expect(change).toHaveBeenCalledWith('add');
+  expect(screen.queryByRole('listbox')).toBeNull();
+});

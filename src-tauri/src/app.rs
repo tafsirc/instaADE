@@ -21,8 +21,11 @@ use crate::ade::{
     Project, ProjectAsk, SessionShown, SshLogin,
 };
 use crate::agents::{self, Agent};
-use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template};
-use crate::auth::{self, Provider, Session};
+use crate::api::{Client, Credentials, Machine, MachineSpec, Me, Org, Snapshot, Template, Tokens};
+use crate::auth::{
+    self, AccountStore, AuthMethod, LoadedAccount, NoopStore, Provider, Session, SlotTokenStore,
+    StoredAccountMeta, TokenStore,
+};
 use crate::clipboard::SecretClipboard;
 use crate::connected::ConnectedStore;
 use crate::errors::{ErrorKind, ErrorView};
@@ -229,13 +232,27 @@ async fn local_version(ade: Ade, app: &Path) -> Option<String> {
 #[cfg(test)]
 type Hook = Arc<dyn Fn(&str) + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrgView {
     pub id: String,
     pub name: String,
     pub tier: String,
     pub personal: bool,
+    pub sizes: Vec<SizeChoice>,
+    pub sleep_choices: Vec<SleepChoice>,
+    pub snapshots: Vec<SnapshotView>,
+    pub orbs_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+    pub id: String,
+    pub login: Option<String>,
+    pub auth_method: AuthMethod,
+    pub expired: bool,
+    pub orgs: Vec<OrgView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -532,6 +549,8 @@ pub struct AppState {
     pub login: Option<String>,
     /// The code to match on the sign-in page, while a sign-in waits.
     pub sign_in_code: Option<String>,
+    pub accounts: Vec<AccountView>,
+    pub selected_account_id: Option<String>,
     pub orgs: Vec<OrgView>,
     pub org_id: Option<String>,
     pub tier: String,
@@ -824,9 +843,63 @@ pub fn visible_machines<'a>(
         .collect()
 }
 
+fn org_name_for(d: &Data, org_id: &str) -> String {
+    d.orgs
+        .iter()
+        .find(|o| o.id == org_id)
+        .map(|o| &o.name)
+        .filter(|n| !n.is_empty())
+        .cloned()
+        .or_else(|| {
+            d.me.as_ref()
+                .and_then(|m| m.org.as_ref())
+                .filter(|o| o.id == org_id)
+                .and_then(|o| o.name.as_ref())
+                .filter(|n| !n.is_empty())
+                .cloned()
+        })
+        .unwrap_or_else(|| org_id.to_string())
+}
+
+fn build_org_views(
+    me: &Me,
+    orgs: &[Org],
+    snapshots: &[Snapshot],
+    templates: &[Template],
+) -> Vec<OrgView> {
+    orgs.iter()
+        .map(|o| {
+            let sizes = sizes_for(orgs, Some(&o.id), me);
+            let sleep_choices = view::sleep_choices(me, o.tier == "free");
+            let orbs_allowed = o.tier != "free" && sleep_choices.iter().any(|c| c.seconds == 0);
+            let snapshots = snapshot_views(snapshots, templates, Some(&o.id));
+            OrgView {
+                id: o.id.clone(),
+                name: o.name.clone(),
+                tier: o.tier.clone(),
+                personal: o.personal,
+                sizes,
+                sleep_choices,
+                snapshots,
+                orbs_allowed,
+            }
+        })
+        .collect()
+}
+
 /// The sandbox rows. `T3 Code connected` needs a connected, running sandbox and a
 /// running desktop app.
 pub fn sandbox_views(d: &Data, org_id: Option<&str>, now: DateTime<Utc>) -> Vec<SandboxView> {
+    sandbox_views_for("acc-1", d, org_id, now)
+}
+
+pub fn sandbox_views_for(
+    account_id: &str,
+    d: &Data,
+    org_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Vec<SandboxView> {
+    let account_login = d.me.as_ref().map(|m| m.login.clone());
     visible_machines(&d.machines, &d.templates, org_id)
         .into_iter()
         .map(|m| {
@@ -835,6 +908,9 @@ pub fn sandbox_views(d: &Data, org_id: Option<&str>, now: DateTime<Utc>) -> Vec<
             v.update_pending = d.update_pending.contains(&m.id);
             v.desktop_behind = d.desktop_behind.contains(&m.id);
             v.connected = d.connected.contains(&m.id);
+            v.account_id = account_id.to_string();
+            v.account_login = account_login.clone();
+            v.org_name = org_name_for(d, &m.org_id);
             v
         })
         .collect()
@@ -993,16 +1069,17 @@ impl AppState {
             .find(|o| Some(&o.id) == org_id.as_ref())
             .map(|o| o.tier.clone())
             .unwrap_or_default();
+        let org_views = build_org_views(me, &orgs, &d.snapshots, &d.templates);
         self.login = Some(me.login.clone());
-        self.orgs = orgs
-            .iter()
-            .map(|o| OrgView {
-                id: o.id.clone(),
-                name: o.name.clone(),
-                tier: o.tier.clone(),
-                personal: o.personal,
-            })
-            .collect();
+        self.accounts = vec![AccountView {
+            id: "acc-1".to_string(),
+            login: Some(me.login.clone()),
+            auth_method: AuthMethod::Oauth,
+            expired: false,
+            orgs: org_views.clone(),
+        }];
+        self.selected_account_id = Some("acc-1".to_string());
+        self.orgs = org_views;
         self.sizes = sizes_for(&orgs, org_id.as_deref(), me);
         self.sleep_choices = view::sleep_choices(me, tier == "free");
         self.orbs.allowed = tier != "free" && self.sleep_choices.iter().any(|c| c.seconds == 0);
@@ -1016,7 +1093,7 @@ impl AppState {
             .as_ref()
             .filter(|(o, _)| Some(o) == org_id.as_ref())
             .map(|(_, step)| *step);
-        self.sandboxes = sandbox_views(d, org_id.as_deref(), now);
+        self.sandboxes = sandbox_views_for("acc-1", d, org_id.as_deref(), now);
         self.snapshots = snapshot_views(&d.snapshots, &d.templates, org_id.as_deref());
         self.tier = tier;
         self.org_id = org_id;
@@ -1065,15 +1142,80 @@ impl AppState {
 
 // ---- Core -----------------------------------------------------------------------------
 
-struct Inner {
-    state: AppState,
-    data: Data,
+struct AccountSlot {
+    id: String,
+    store_key: Option<String>,
+    persisted: bool,
+    auth_method: AuthMethod,
+    expired: bool,
+    cached_user_id: Option<i64>,
+    cached_login: Option<String>,
     session: Option<Arc<Session>>,
     client: Option<Client>,
-    /// Counts account changes (sign-out, a new session, a session the server ended). Only
-    /// `Core::transition` moves it, under the account lock. A flow that started under an
-    /// older count must not act or write.
+    data: Data,
+    /// Generation counter for this slot's active session.
     account: u64,
+}
+
+struct SwappableStore(std::sync::Mutex<Arc<dyn TokenStore>>);
+
+impl SwappableStore {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(Arc::new(NoopStore)))
+    }
+
+    fn set(&self, store: Arc<dyn TokenStore>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = store;
+    }
+}
+
+impl TokenStore for SwappableStore {
+    fn load(&self) -> std::result::Result<Option<Tokens>, String> {
+        let store = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        store.load()
+    }
+
+    fn save(&self, tokens: &Tokens) -> std::result::Result<(), String> {
+        let store = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        store.save(tokens)
+    }
+
+    fn clear(&self) -> std::result::Result<(), String> {
+        let store = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        store.clear()
+    }
+}
+
+struct Inner {
+    state: AppState,
+    slots: Vec<AccountSlot>,
+    /// Legacy scratch data when no account slot is installed yet.
+    draft: Data,
+    /// Monotonic counter bumped whenever an account slot is added, replaced, removed, or expired.
+    account: u64,
+    next_slot_seq: u64,
+    /// Generation + cancel handle for the active interactive sign-in.
+    sign_in_seq: u64,
+    sign_in_cancel: Option<watch::Sender<bool>>,
+    /// When `state.selected_account_id` is `Some`, distinguishes viewing all workspaces of that
+    /// account (`true`) from resolving the personal/selected workspace (`false`).
+    scope_account_all: bool,
+    /// Resolved `(slot_id, org_id)` for workspace-scoped controls (Orbs, etc.).
+    target_org: Option<(String, String)>,
+    /// Which slot owns `state.progress`.
+    progress_slot: Option<String>,
     /// The error a failed full refresh put in `state.error`. The next successful full refresh
     /// clears `state.error` while it still holds exactly this. A user action's result (`settle`)
     /// takes the error line over and forgets it.
@@ -1105,32 +1247,419 @@ impl StepsShown {
     }
 }
 
+/// Scoped read view for a flow running under a specific `account` generation.
+struct AccountRead<'a> {
+    inner: &'a Inner,
+    slot: Option<usize>,
+}
+
+impl<'a> AccountRead<'a> {
+    fn data(&self) -> &'a Data {
+        self.slot
+            .map_or(&self.inner.draft, |idx| &self.inner.slots[idx].data)
+    }
+
+    fn client(&self) -> Option<&'a Client> {
+        self.slot
+            .and_then(|idx| self.inner.slots[idx].client.as_ref())
+    }
+
+    fn state(&self) -> &'a AppState {
+        &self.inner.state
+    }
+
+    fn sync_version(&self, ade: Ade) -> Option<String> {
+        self.inner.sync_version(ade)
+    }
+}
+
+/// Scoped mutable view for a flow running under a specific `account` generation.
+struct AccountScope<'a> {
+    inner: &'a mut Inner,
+    slot: Option<usize>,
+}
+
+impl<'a> AccountScope<'a> {
+    fn data(&self) -> &Data {
+        self.slot
+            .map_or(&self.inner.draft, |idx| &self.inner.slots[idx].data)
+    }
+
+    fn data_mut(&mut self) -> &mut Data {
+        match self.slot {
+            Some(idx) => &mut self.inner.slots[idx].data,
+            None => &mut self.inner.draft,
+        }
+    }
+
+    fn slot_id(&self) -> Option<&str> {
+        self.slot.map(|idx| self.inner.slots[idx].id.as_str())
+    }
+
+    fn state(&self) -> &AppState {
+        &self.inner.state
+    }
+
+    fn state_mut(&mut self) -> &mut AppState {
+        &mut self.inner.state
+    }
+
+    fn rebuild(&mut self) {
+        self.inner.rebuild();
+    }
+
+    fn clear_progress(&mut self) {
+        self.inner.clear_progress();
+    }
+
+    fn settle<T>(&mut self, r: &Res<T>) {
+        self.inner.settle(r);
+    }
+
+    fn github_views(&mut self) {
+        self.inner.github_views();
+    }
+
+    fn offers_github(&self, id: &str) -> bool {
+        self.inner.offers_github(id)
+    }
+
+    fn in_view(&self, id: &str) -> bool {
+        self.inner.in_view(id)
+    }
+
+    fn shows_step(&self, id: &str, ade: Ade) -> bool {
+        self.inner.shows_step(id, ade)
+    }
+
+    fn orbs_step(&mut self, org: &str, step: Option<crate::orbs::OrbsStep>) {
+        self.data_mut().orbs_flow = step.map(|s| (org.to_string(), s));
+        if self.selects(org) {
+            self.inner.state.orbs.step = step;
+        }
+    }
+
+    fn selects(&self, org: &str) -> bool {
+        match self.slot {
+            Some(idx) => self
+                .inner
+                .target_org
+                .as_ref()
+                .is_some_and(|(sid, oid)| sid == &self.inner.slots[idx].id && oid == org),
+            None => self.inner.selects(org),
+        }
+    }
+}
+
 impl Inner {
+    #[cfg(test)]
+    fn data(&self) -> &Data {
+        self.slots.first().map_or(&self.draft, |s| &s.data)
+    }
+
+    #[cfg(test)]
+    fn data_mut(&mut self) -> &mut Data {
+        if let Some(s) = self.slots.first_mut() {
+            &mut s.data
+        } else {
+            &mut self.draft
+        }
+    }
+
+    #[cfg(test)]
+    fn session(&self) -> Option<Arc<Session>> {
+        self.slots.first().and_then(|s| s.session.clone())
+    }
+
+    #[cfg(test)]
+    fn clear_test_clients(&mut self) {
+        for s in &mut self.slots {
+            s.client = None;
+        }
+    }
+
+    fn slot_index_for_account(&self, account: u64) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| !s.expired && s.account == account)
+    }
+
+    fn accepts(&self, account: u64) -> bool {
+        self.slot_index_for_account(account).is_some()
+            || (self.slots.is_empty() && self.account == account)
+    }
+
+    fn slot_index_by_id(&self, id: &str) -> Option<usize> {
+        self.slots.iter().position(|s| s.id == id)
+    }
+
+    fn active_slot_index_for_sandbox(&self, id: &str) -> std::result::Result<usize, ErrorView> {
+        if let Some(idx) = self.slots.iter().position(|s| {
+            !s.expired && s.client.is_some() && s.data.machines.iter().any(|m| m.id == id)
+        }) {
+            return Ok(idx);
+        }
+        if let Some(idx) = self.slots.iter().position(|s| {
+            !s.expired
+                && s.client.is_some()
+                && (s.data.connected.contains(id)
+                    || s.data.repos.contains_key(id)
+                    || s.data.github.contains_key(id)
+                    || s.data.open_probes.keys().any(|(m, _)| m == id)
+                    || s.data.steps_done.iter().any(|(m, _)| m == id)
+                    || s.data.steps_holding.iter().any(|(m, _)| m == id))
+        }) {
+            return Ok(idx);
+        }
+        if self
+            .slots
+            .iter()
+            .any(|s| s.expired && s.data.machines.iter().any(|m| m.id == id))
+        {
+            return Err(ErrorView::other(
+                "This sandbox's account session has expired. Sign in again.",
+            ));
+        }
+        if let Some((ref sid, _)) = self.target_org
+            && let Some(idx) = self
+                .slots
+                .iter()
+                .position(|s| !s.expired && s.client.is_some() && &s.id == sid)
+        {
+            return Ok(idx);
+        }
+        self.slots
+            .iter()
+            .position(|s| !s.expired && s.client.is_some())
+            .ok_or_else(not_signed_in)
+    }
+
+    fn all_machine_ids(&self) -> HashSet<String> {
+        self.slots
+            .iter()
+            .flat_map(|s| s.data.machines.iter().map(|m| m.id.clone()))
+            .collect()
+    }
+
     /// Whether `org` is the selected workspace.
     fn selects(&self, org: &str) -> bool {
-        self.state.org_id.as_deref() == Some(org)
+        self.target_org.as_ref().is_some_and(|(_, o)| o == org)
+            || (self.slots.is_empty() && self.state.org_id.as_deref() == Some(org))
     }
 
     /// Sets, or with `None` ends, the step of the Amp orbs flow in workspace `org`. The view
-    /// shows it while `org` is selected (`AppState::apply`).
+    /// shows it while `org` is selected (`AppState::apply` / `rebuild`).
+    #[cfg(test)]
     fn orbs_step(&mut self, org: &str, step: Option<crate::orbs::OrbsStep>) {
-        self.data.orbs_flow = step.map(|s| (org.to_string(), s));
+        self.data_mut().orbs_flow = step.map(|s| (org.to_string(), s));
         if self.selects(org) {
             self.state.orbs.step = step;
         }
     }
 
     fn rebuild(&mut self) {
-        self.state.apply(&self.data, Utc::now());
-        // A step whose sandbox left the list, such as after a workspace switch, holds the
-        // popover no more, also once the sandbox is back.
-        let holding = std::mem::take(&mut self.data.steps_holding);
-        self.data.steps_holding = holding
-            .into_iter()
-            .filter(|(id, _)| self.in_view(id))
-            .collect();
-        let holding = std::mem::take(&mut self.data.github_holding);
-        self.data.github_holding = holding.into_iter().filter(|id| self.in_view(id)).collect();
+        if self.slots.is_empty() {
+            if self.draft.me.is_some() {
+                self.state.apply(&self.draft, Utc::now());
+            } else {
+                self.state.accounts.clear();
+                self.state.selected_account_id = None;
+                self.target_org = None;
+            }
+            let holding = std::mem::take(&mut self.draft.steps_holding);
+            self.draft.steps_holding = holding
+                .into_iter()
+                .filter(|(id, _)| self.in_view(id))
+                .collect();
+            let holding = std::mem::take(&mut self.draft.github_holding);
+            self.draft.github_holding = holding.into_iter().filter(|id| self.in_view(id)).collect();
+            self.github_views();
+            return;
+        }
+
+        let now = Utc::now();
+        self.state.signed_in = true;
+
+        let mut account_views = Vec::with_capacity(self.slots.len());
+        let mut active_indices = Vec::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if !slot.expired && slot.client.is_some() {
+                active_indices.push(idx);
+            }
+            let login = slot
+                .data
+                .me
+                .as_ref()
+                .map(|m| m.login.clone())
+                .or_else(|| slot.cached_login.clone());
+            let orgs = if let Some(me) = &slot.data.me {
+                let eff = effective_orgs(me, &slot.data.orgs);
+                build_org_views(me, &eff, &slot.data.snapshots, &slot.data.templates)
+            } else {
+                Vec::new()
+            };
+            account_views.push(AccountView {
+                id: slot.id.clone(),
+                login,
+                auth_method: slot.auth_method,
+                expired: slot.expired,
+                orgs,
+            });
+        }
+        self.state.accounts = account_views;
+
+        // Keep selected_account_id only if it identifies a currently active slot.
+        let sel_idx = self.state.selected_account_id.as_ref().and_then(|aid| {
+            active_indices
+                .iter()
+                .copied()
+                .find(|&idx| &self.slots[idx].id == aid)
+        });
+        if sel_idx.is_none() {
+            self.state.selected_account_id = None;
+            self.state.org_id = None;
+            self.scope_account_all = false;
+        }
+
+        // Resolve `org_id` when a single account is selected, else clear it for "All Accounts".
+        if let Some(idx) = sel_idx {
+            let slot = &self.slots[idx];
+            if let Some(me) = &slot.data.me {
+                let eff = effective_orgs(me, &slot.data.orgs);
+                if let Some(cur_org) = self.state.org_id.as_deref() {
+                    if eff.iter().any(|o| o.id == cur_org) {
+                        self.scope_account_all = false;
+                    } else {
+                        self.state.org_id = resolve_org_id(None, me, &eff);
+                        self.scope_account_all = false;
+                    }
+                } else if !self.scope_account_all {
+                    self.state.org_id = resolve_org_id(None, me, &eff);
+                }
+            } else if self.scope_account_all {
+                self.state.org_id = None;
+            }
+        }
+
+        // Resolve target (slot_id, org_id) for workspace-scoped controls (Orbs, Create defaults).
+        let prev_target = self.target_org.clone();
+        let resolved_target = if let Some(idx) = sel_idx {
+            let slot = &self.slots[idx];
+            self.state
+                .org_id
+                .clone()
+                .or_else(|| {
+                    slot.data.me.as_ref().and_then(|me| {
+                        let eff = effective_orgs(me, &slot.data.orgs);
+                        resolve_org_id(None, me, &eff)
+                    })
+                })
+                .map(|oid| (slot.id.clone(), oid))
+        } else {
+            active_indices.iter().find_map(|&idx| {
+                let slot = &self.slots[idx];
+                slot.data.me.as_ref().and_then(|me| {
+                    let eff = effective_orgs(me, &slot.data.orgs);
+                    resolve_org_id(None, me, &eff).map(|oid| (slot.id.clone(), oid))
+                })
+            })
+        };
+        if prev_target != resolved_target {
+            self.state.orbs.provider_id = None;
+            self.state.orbs.status = None;
+        }
+        self.target_org = resolved_target.clone();
+
+        // Populate top-level single-workspace fields from `focus_slot` + `focus_org`.
+        let focus_idx = resolved_target
+            .as_ref()
+            .and_then(|(sid, _)| {
+                active_indices
+                    .iter()
+                    .copied()
+                    .find(|&i| &self.slots[i].id == sid)
+            })
+            .or_else(|| active_indices.first().copied());
+        if let Some(idx) = focus_idx {
+            let slot = &self.slots[idx];
+            let view_orgs = &self.state.accounts[idx].orgs;
+            if let Some(me) = &slot.data.me {
+                let eff = effective_orgs(me, &slot.data.orgs);
+                let target_oid = resolved_target
+                    .as_ref()
+                    .filter(|(sid, _)| sid == &slot.id)
+                    .map(|(_, oid)| oid.as_str())
+                    .or_else(|| eff.first().map(|o| o.id.as_str()));
+                let tier = target_oid
+                    .and_then(|oid| eff.iter().find(|o| o.id == oid).map(|o| o.tier.clone()))
+                    .unwrap_or_default();
+                self.state.login = Some(me.login.clone());
+                self.state.orgs = view_orgs.clone();
+                self.state.sizes = sizes_for(&eff, target_oid, me);
+                self.state.sleep_choices = view::sleep_choices(me, tier == "free");
+                self.state.orbs.allowed =
+                    tier != "free" && self.state.sleep_choices.iter().any(|c| c.seconds == 0);
+                self.state.orbs.step = slot
+                    .data
+                    .orbs_flow
+                    .as_ref()
+                    .filter(|(o, _)| Some(o.as_str()) == target_oid)
+                    .map(|(_, step)| *step);
+                self.state.snapshots =
+                    snapshot_views(&slot.data.snapshots, &slot.data.templates, target_oid);
+                self.state.tier = tier;
+            } else {
+                self.state.login = slot.cached_login.clone();
+                self.state.orgs.clear();
+                self.state.sizes.clear();
+                self.state.sleep_choices.clear();
+                self.state.snapshots.clear();
+                self.state.tier.clear();
+                self.state.orbs.allowed = false;
+                self.state.orbs.step = None;
+            }
+        } else {
+            self.state.login = None;
+            self.state.orgs.clear();
+            self.state.sizes.clear();
+            self.state.sleep_choices.clear();
+            self.state.snapshots.clear();
+            self.state.tier.clear();
+            self.state.orbs = Default::default();
+        }
+
+        // Aggregate visible sandboxes across active matching slots, deduplicated by machine id.
+        let mut sandboxes = Vec::new();
+        let mut seen = HashSet::new();
+        for &idx in &active_indices {
+            let slot = &self.slots[idx];
+            if let Some(ref sel_acct) = self.state.selected_account_id
+                && &slot.id != sel_acct
+            {
+                continue;
+            }
+            let filter_org = if self.state.selected_account_id.is_some() {
+                self.state.org_id.as_deref()
+            } else {
+                None
+            };
+            for sv in sandbox_views_for(&slot.id, &slot.data, filter_org, now) {
+                if seen.insert(sv.id.clone()) {
+                    sandboxes.push(sv);
+                }
+            }
+        }
+        self.state.sandboxes = sandboxes;
+
+        // Release steps & GitHub holds for sandboxes that left the current view.
+        let all_listed = self.all_machine_ids();
+        let in_view_ids: HashSet<String> =
+            self.state.sandboxes.iter().map(|s| s.id.clone()).collect();
+        let keeps_hold = |id: &str| in_view_ids.contains(id) || !all_listed.contains(id);
+        for slot in &mut self.slots {
+            slot.data.steps_holding.retain(|(id, _)| keeps_hold(id));
+            slot.data.github_holding.retain(|id| keeps_hold(id));
+        }
         self.github_views();
     }
 
@@ -1147,23 +1676,59 @@ impl Inner {
 
     /// A step the popover no longer shows holds it no more, also once it shows again.
     fn release_hidden_steps(&mut self) {
-        let holding = std::mem::take(&mut self.data.steps_holding);
-        self.data.steps_holding = holding
-            .into_iter()
-            .filter(|(id, ade)| self.shows_step(id, *ade))
-            .collect();
+        let mut hidden: HashSet<(String, Ade)> = HashSet::new();
+        for s in &self.state.next_steps {
+            if !(self.steps_shown.show(&s.sandbox_id) && s.shows_in(self.picked)) {
+                hidden.insert((s.sandbox_id.clone(), s.ade));
+            }
+        }
+        for slot in &mut self.slots {
+            slot.data.steps_holding.retain(|k| {
+                !hidden.contains(k)
+                    && self.state.next_steps.iter().any(|s| {
+                        s.is(&k.0, k.1)
+                            && self.steps_shown.show(&s.sandbox_id)
+                            && s.shows_in(self.picked)
+                    })
+            });
+        }
+        self.draft.steps_holding.retain(|(id, ade)| {
+            self.steps_shown.show(id)
+                && self
+                    .state
+                    .next_steps
+                    .iter()
+                    .any(|s| s.is(id, *ade) && s.shows_in(self.picked))
+        });
     }
 
     /// `state.github` from what the app knows, for the sandboxes the list shows.
     fn github_views(&mut self) {
-        let d = &self.data;
+        if self.slots.is_empty() {
+            let d = &self.draft;
+            self.state.github = self
+                .state
+                .sandboxes
+                .iter()
+                .filter_map(|s| {
+                    let later = d.github_later.contains(&s.id);
+                    d.github.get(&s.id).map(|g| g.view(&s.id, later))
+                })
+                .collect();
+            return;
+        }
         self.state.github = self
             .state
             .sandboxes
             .iter()
-            .filter_map(|s| {
-                let later = d.github_later.contains(&s.id);
-                d.github.get(&s.id).map(|g| g.view(&s.id, later))
+            .filter_map(|sv| {
+                let slot = self
+                    .slots
+                    .iter()
+                    .find(|s| s.id == sv.account_id)
+                    .or_else(|| self.slots.first())?;
+                let later = slot.data.github_later.contains(&sv.id);
+                slot.data.github.get(&sv.id).map(|g| g.view(&sv.id, later))
             })
             .collect();
     }
@@ -1185,39 +1750,77 @@ impl Inner {
     /// Whether a GitHub sign-in of the app runs on sandbox `id`, which the list shows: from the
     /// click until it succeeds, fails, times out or is cancelled.
     fn signs_in_github(&self, id: &str) -> bool {
-        self.data.github.get(id).is_some_and(Github::signing)
-            && self.state.sandboxes.iter().any(|s| s.id == id)
+        let signing = if self.slots.is_empty() {
+            self.draft.github.get(id).is_some_and(Github::signing)
+        } else {
+            self.slots
+                .iter()
+                .any(|s| !s.expired && s.data.github.get(id).is_some_and(Github::signing))
+        };
+        signing && self.state.sandboxes.iter().any(|s| s.id == id)
     }
 
-    /// Whether sandbox `id` can show in the list: the list has it, or the account's list does
-    /// not know it yet (a sandbox made just now, which the refresh that ends its create lists).
+    /// Whether sandbox `id` can show in the list: the list has it, or none of the accounts' lists
+    /// know it yet (a sandbox made just now, which the refresh that ends its create lists).
     fn in_view(&self, id: &str) -> bool {
-        self.state.sandboxes.iter().any(|m| m.id == id)
-            || !self.data.machines.iter().any(|m| m.id == id)
+        if self.state.sandboxes.iter().any(|m| m.id == id) {
+            return true;
+        }
+        if self.slots.is_empty() {
+            !self.draft.machines.iter().any(|m| m.id == id)
+        } else {
+            !self
+                .slots
+                .iter()
+                .any(|s| s.data.machines.iter().any(|m| m.id == id))
+        }
     }
 
     /// Records the desktop version of `ade` just read. For an ADE that pins the desktop
     /// version, a move from one known version to another gives the sandboxes to bring along.
-    fn set_desktop_version(&mut self, ade: Ade, version: Option<String>) -> Option<SyncJob> {
+    fn set_desktop_version(&mut self, ade: Ade, version: Option<String>) -> Vec<SyncJob> {
         let changed = version_changed(self.state.desktop(ade), version.as_deref());
-        let job = (changed && ade.pins_local_version())
-            .then(|| version.clone())
-            .flatten()
-            .map(|v| SyncJob {
-                ade,
-                version: v,
-                ids: sync_targets(&self.data, ade),
-                account: self.account,
-            });
+        let mut jobs = Vec::new();
+        if changed
+            && ade.pins_local_version()
+            && let Some(v) = &version
+        {
+            if self.slots.is_empty() {
+                let ids = sync_targets(&self.draft, ade);
+                if !ids.is_empty() {
+                    jobs.push(SyncJob {
+                        ade,
+                        version: v.clone(),
+                        ids,
+                        account: self.account,
+                    });
+                }
+            } else {
+                for slot in &self.slots {
+                    if slot.expired || slot.client.is_none() {
+                        continue;
+                    }
+                    let ids = sync_targets(&slot.data, ade);
+                    if !ids.is_empty() {
+                        jobs.push(SyncJob {
+                            ade,
+                            version: v.clone(),
+                            ids,
+                            account: slot.account,
+                        });
+                    }
+                }
+            }
+        }
         self.state.set_desktop(ade, version);
-        job
+        jobs
     }
 
     /// `set_desktop_version` for each ADE read.
     fn set_desktop_versions(&mut self, found: Vec<(Ade, Option<String>)>) -> Vec<SyncJob> {
         found
             .into_iter()
-            .filter_map(|(ade, v)| self.set_desktop_version(ade, v))
+            .flat_map(|(ade, v)| self.set_desktop_version(ade, v))
             .collect()
     }
 
@@ -1231,6 +1834,7 @@ impl Inner {
 
     /// Ends the progress, and the copy of its error in `state.error`.
     fn clear_progress(&mut self) {
+        self.progress_slot = None;
         if let Some(p) = self.state.progress.take()
             && p.error.is_some()
             && p.error == self.state.error
@@ -1277,10 +1881,15 @@ impl Inner {
         self.state.error = None;
     }
 
-    /// Shows a failed save of the current session's rotated tokens. A session the server
+    /// Shows a failed save of any current session's rotated tokens. A session the server
     /// ended is an account change, which `Core::end_session` makes.
     fn session_flags(&mut self) {
-        if let Some(e) = self.session.as_ref().and_then(|s| s.store_error()) {
+        if let Some(e) = self
+            .slots
+            .iter()
+            .filter_map(|s| s.session.as_ref()?.store_error())
+            .next()
+        {
             self.state.error = Some(ErrorView::other(format!(
                 "Could not save your sign-in to the keychain: {e}"
             )));
@@ -1305,6 +1914,8 @@ pub struct CreateArgs {
     pub auto_suspend_after_seconds: Option<i64>,
     /// The ADE to set up; None: a plain sandbox, with no ADE.
     pub ade: Option<Ade>,
+    pub account_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 /// What an account change puts in place of the current account.
@@ -1313,7 +1924,8 @@ enum Next {
     Nobody,
     /// The session the last run saved. It never replaces another session.
     Saved(Session),
-    /// The session of a device sign-in; its tokens are saved as part of the change.
+    /// Test only: the session of a device sign-in; its tokens are saved as part of the change.
+    #[cfg(test)]
     SignedIn(Session),
 }
 
@@ -1321,7 +1933,8 @@ enum Next {
 struct Changed {
     /// The account count after the change.
     account: u64,
-    /// The new session is in place.
+    /// Test only: the new session is in place.
+    #[cfg(test)]
     signed_in: bool,
     /// The first store failure; the error line shows it too.
     error: Option<String>,
@@ -1332,6 +1945,8 @@ pub struct Core {
     keys: Arc<dyn KeyStore>,
     ssh: Arc<dyn SshTokenStore>,
     connected: Arc<dyn ConnectedStore>,
+    /// Optional multi-account persistence store (set at startup and in multi-account tests).
+    account_store: OnceLock<Arc<dyn AccountStore>>,
     open: Opener,
     /// Opens a login in the user's terminal, for Open in Terminal and a terminal ADE (Herdr, Amp);
     /// a test puts its own in place.
@@ -1452,7 +2067,7 @@ impl Gate for FlowGate {
             .side_effects
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.core.lock().account != self.account {
+        if !self.core.lock().accepts(self.account) {
             return false;
         }
         f();
@@ -1677,6 +2292,7 @@ impl Core {
             keys,
             ssh,
             connected,
+            account_store: OnceLock::new(),
             open,
             terminal: Arc::new(|ssh: &Path, args: &[String]| ssh::open_in_terminal(ssh, args)),
             locate: Arc::new(Ade::locate),
@@ -1728,15 +2344,26 @@ impl Core {
             logs: Mutex::new(Vec::new()),
             inner: Mutex::new(Inner {
                 state,
-                data: Data::default(),
-                session: None,
-                client: None,
+                slots: Vec::new(),
+                draft: Data::default(),
                 account: 0,
+                next_slot_seq: 0,
+                sign_in_seq: 0,
+                sign_in_cancel: None,
+                scope_account_all: false,
+                target_org: None,
+                progress_slot: None,
                 refresh_error: None,
                 steps_shown: StepsShown::default(),
                 picked: None,
             }),
         }
+    }
+
+    /// Configures multi-account token persistence. Called once at startup and in multi-account
+    /// tests so legacy unit tests never touch the OS keyring.
+    pub fn set_account_store(&self, store: Arc<dyn AccountStore>) {
+        let _ = self.account_store.set(store);
     }
 
     /// Test only: finds the ADEs' apps with `locate` and checks them with `verify` instead of
@@ -1875,41 +2502,162 @@ impl Core {
     }
 
     /// Changes the state for a flow that began under `account`: `f` runs only while that
-    /// account is current, and the check and the change are one step. None when it changed.
-    fn update_in<R>(&self, account: u64, f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
+    /// account is active (or no slots exist yet and `inner.account == account`).
+    fn update_in<R>(&self, account: u64, f: impl FnOnce(&mut AccountScope<'_>) -> R) -> Option<R> {
         let (r, state) = {
             let mut g = self.lock();
-            if g.account != account {
+            if !g.accepts(account) {
                 return None;
             }
-            let r = f(&mut g);
+            let slot = g.slot_index_for_account(account);
+            let mut scope = AccountScope {
+                inner: &mut g,
+                slot,
+            };
+            let r = f(&mut scope);
             (r, g.state.clone())
         };
         (self.emit)(&state);
         Some(r)
     }
 
-    /// Reads the state for a flow that began under `account`; None when it changed.
-    fn read_in<R>(&self, account: u64, f: impl FnOnce(&Inner) -> R) -> Option<R> {
+    /// Reads the state for a flow that began under `account`; None when it ended or changed.
+    fn read_in<R>(&self, account: u64, f: impl FnOnce(&AccountRead<'_>) -> R) -> Option<R> {
         let g = self.lock();
-        (g.account == account).then(|| f(&g))
+        if !g.accepts(account) {
+            return None;
+        }
+        let slot = g.slot_index_for_account(account);
+        let reader = AccountRead { inner: &g, slot };
+        Some(f(&reader))
     }
 
     pub fn state(&self) -> AppState {
         self.lock().state.clone()
     }
 
-    /// The current account count.
+    /// The current global account count.
     fn account(&self) -> u64 {
         self.lock().account
     }
 
-    /// What a flow captures when it starts, read in one step: the client, the account count
-    /// it belongs to, and whatever `f` reads from the state.
-    fn signed_in_with<R>(&self, f: impl FnOnce(&Inner) -> R) -> Res<(Client, u64, R)> {
+    fn has_account(&self, account: u64) -> bool {
+        self.lock().accepts(account)
+    }
+
+    /// Resolves the active slot's account generation for operations targeting sandbox `id`.
+    fn account_for_sandbox(&self, id: &str) -> u64 {
         let g = self.lock();
-        let client = g.client.clone().ok_or_else(not_signed_in)?;
-        Ok((client, g.account, f(&g)))
+        if let Ok(idx) = g.active_slot_index_for_sandbox(id) {
+            return g.slots[idx].account;
+        }
+        g.account
+    }
+
+    /// Resolves the account generation for dismissing/acting on a next step `(id, ade)`.
+    fn account_for_step(&self, id: &str, ade: Ade) -> u64 {
+        let g = self.lock();
+        if let Some(s) = g
+            .slots
+            .iter()
+            .find(|s| !s.expired && s.data.machines.iter().any(|m| m.id == id))
+        {
+            return s.account;
+        }
+        if let Some(s) = g.slots.iter().find(|s| {
+            !s.expired
+                && (s.data.steps_done.contains(&(id.to_string(), ade))
+                    || s.data.repos.contains_key(id))
+        }) {
+            return s.account;
+        }
+        if let Ok(idx) = g.active_slot_index_for_sandbox(id) {
+            return g.slots[idx].account;
+        }
+        g.account
+    }
+
+    /// Resolves the account generation for `create_sandbox`.
+    fn account_for_create(&self, account_id: Option<&str>, org_id: Option<&str>) -> u64 {
+        let g = self.lock();
+        if let Some(aid) = account_id
+            && let Some(s) = g.slots.iter().find(|s| !s.expired && s.id == aid)
+        {
+            return s.account;
+        }
+        if let Some(oid) = org_id
+            && let Some(s) = g.slots.iter().find(|s| {
+                !s.expired
+                    && s.client.is_some()
+                    && (s.data.orgs.iter().any(|o| o.id == oid)
+                        || s.data
+                            .me
+                            .as_ref()
+                            .and_then(|m| m.org.as_ref())
+                            .is_some_and(|o| o.id == oid))
+            })
+        {
+            return s.account;
+        }
+        if let Some((ref sid, _)) = g.target_org
+            && let Some(s) = g.slots.iter().find(|s| !s.expired && &s.id == sid)
+        {
+            return s.account;
+        }
+        g.slots
+            .iter()
+            .find(|s| !s.expired && s.client.is_some())
+            .map_or(g.account, |s| s.account)
+    }
+
+    /// Captures the client, slot account count, and read closure for the default/target active slot.
+    fn signed_in_with<R>(&self, f: impl FnOnce(&AccountRead<'_>) -> R) -> Res<(Client, u64, R)> {
+        let g = self.lock();
+        let idx = g
+            .target_org
+            .as_ref()
+            .and_then(|(sid, _)| {
+                g.slots
+                    .iter()
+                    .position(|s| !s.expired && s.client.is_some() && &s.id == sid)
+            })
+            .or_else(|| {
+                g.slots
+                    .iter()
+                    .position(|s| !s.expired && s.client.is_some())
+            })
+            .ok_or_else(not_signed_in)?;
+        let slot = &g.slots[idx];
+        let client = slot.client.clone().ok_or_else(not_signed_in)?;
+        let account = slot.account;
+        let reader = AccountRead {
+            inner: &g,
+            slot: Some(idx),
+        };
+        Ok((client, account, f(&reader)))
+    }
+
+    /// Captures the client, slot account count, and read closure for the slot owning sandbox `id`.
+    fn signed_in_for_sandbox_with<R>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&AccountRead<'_>) -> R,
+    ) -> Res<(Client, u64, R)> {
+        let g = self.lock();
+        let idx = g.active_slot_index_for_sandbox(id)?;
+        let slot = &g.slots[idx];
+        let client = slot.client.clone().ok_or_else(not_signed_in)?;
+        let account = slot.account;
+        let reader = AccountRead {
+            inner: &g,
+            slot: Some(idx),
+        };
+        Ok((client, account, f(&reader)))
+    }
+
+    fn signed_in_for_sandbox(&self, id: &str) -> Res<(Client, u64)> {
+        self.signed_in_for_sandbox_with(id, |_| ())
+            .map(|(c, a, ())| (c, a))
     }
 
     fn signed_in(&self) -> Res<(Client, u64)> {
@@ -1920,7 +2668,19 @@ impl Core {
         self.signed_in().map(|(c, _)| c)
     }
 
-    /// The instabox client of the account signed in now, if any (the T3 proxy reads with it).
+    fn client_for_account(&self, account: u64) -> Option<Client> {
+        self.read_in(account, |r| r.client().cloned()).flatten()
+    }
+
+    /// The instabox client for sandbox `id` (the T3 local proxy routes through the account
+    /// owning `id`).
+    pub fn client_for_sandbox(&self, id: &str) -> Option<Client> {
+        let g = self.lock();
+        let idx = g.active_slot_index_for_sandbox(id).ok()?;
+        g.slots[idx].client.clone()
+    }
+
+    /// The instabox client of the default/target active slot, if any.
     pub fn current_client(&self) -> Option<Client> {
         self.client().ok()
     }
@@ -1989,7 +2749,7 @@ impl Core {
     ) -> Res<String> {
         let name = self
             .read_in(account, |i| {
-                i.state
+                i.state()
                     .sandboxes
                     .iter()
                     .find(|s| s.id == id)
@@ -2062,22 +2822,39 @@ impl Core {
             .side_effects
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (old, old_user, old_ids) = {
-            let i = self.lock();
-            if since.is_some_and(|s| s != i.account) {
+        let (old_sessions, old_removals, clear_store) = {
+            let mut i = self.lock();
+            if since.is_some_and(|s| !i.accepts(s) && s != i.account) {
                 return None;
             }
-            if matches!(next, Next::Saved(_)) && i.session.is_some() {
+            if matches!(next, Next::Saved(_)) && !i.slots.is_empty() {
                 return None;
             }
-            let ids: Vec<String> = i.data.machines.iter().map(|m| m.id.clone()).collect();
-            (i.session.clone(), i.data.user(), ids)
+            if matches!(next, Next::Nobody)
+                && let Some(tx) = i.sign_in_cancel.take()
+            {
+                i.sign_in_seq += 1;
+                let _ = tx.send(true);
+            }
+            let sessions: Vec<_> = i.slots.iter().filter_map(|s| s.session.clone()).collect();
+            let removals: Vec<_> = i
+                .slots
+                .iter()
+                .filter_map(|s| {
+                    let user = s.data.user().or(s.cached_user_id)?;
+                    let ids: Vec<String> = s.data.machines.iter().map(|m| m.id.clone()).collect();
+                    Some((user, ids))
+                })
+                .collect();
+            (sessions, removals, matches!(next, Next::Nobody))
         };
-        // Read before the session ends: an ended session has no token.
-        let token = old.as_ref().and_then(|s| s.current_access_token());
+        let tokens: Vec<String> = old_sessions
+            .iter()
+            .filter_map(|s| s.current_access_token())
+            .collect();
         let saved = matches!(next, Next::Saved(_));
         let mut errors: Vec<String> = Vec::new();
-        if let Some(s) = &old {
+        for s in &old_sessions {
             match next {
                 Next::Nobody => errors.extend(s.sign_out().err().map(|e| e.to_string())),
                 _ => s.retire(),
@@ -2086,55 +2863,81 @@ impl Core {
         let session = match next {
             Next::Nobody => None,
             Next::Saved(s) => Some(s),
+            #[cfg(test)]
             Next::SignedIn(s) => match s.save() {
                 Ok(()) => Some(s),
                 Err(e) => {
                     errors.push(e.to_string());
-                    // The ended session's tokens must not stay behind either.
-                    if let Some(o) = &old {
+                    for o in &old_sessions {
                         errors.extend(o.sign_out().err().map(|e| e.to_string()));
                     }
                     None
                 }
             },
         };
+        if clear_store && let Some(store) = self.account_store.get() {
+            errors.extend(store.clear_all().err());
+        }
         if !saved {
             errors.extend(self.keys.clear().err());
             errors.extend(self.ssh.clear_all().err());
         }
-        if !saved
-            && session.is_none()
-            && let Some(user) = old_user
-        {
-            let removed = ssh_config::remove_account(&self.home, user, &old_ids);
-            errors.extend(removed.err().map(|e| format!("{e:#}")));
+        if !saved && session.is_none() {
+            for (user, ids) in old_removals {
+                let removed = ssh_config::remove_account(&self.home, user, &ids);
+                errors.extend(removed.err().map(|e| format!("{e:#}")));
+            }
         }
         let error = errors.into_iter().next();
         let signed_in = session.is_some();
         let (account, state) = {
             let mut i = self.lock();
             i.account += 1;
+            let acct_gen = i.account;
+            i.slots.clear();
+            i.draft = Data::default();
+            i.progress_slot = None;
+            i.target_org = None;
+            i.scope_account_all = false;
             i.state = i.state.signed_out();
-            i.data = Data::default();
-            i.session = session.map(Arc::new);
-            i.client = i.session.clone().map(|s| {
-                let creds: Arc<dyn Credentials> = s;
-                Client::new(self.base.clone(), creds)
-            });
-            i.state.signed_in = signed_in;
+            if let Some(s) = session {
+                let auth_method = s.auth_method();
+                let s = Arc::new(s);
+                let client = Client::new(self.base.clone(), s.clone() as Arc<dyn Credentials>);
+                i.slots.push(AccountSlot {
+                    id: "acc-1".to_string(),
+                    store_key: None,
+                    persisted: false,
+                    auth_method,
+                    expired: false,
+                    cached_user_id: None,
+                    cached_login: None,
+                    session: Some(s),
+                    client: Some(client),
+                    data: Data::default(),
+                    account: acct_gen,
+                });
+                i.state.selected_account_id = Some("acc-1".to_string());
+                i.state.signed_in = true;
+                i.rebuild();
+            } else {
+                i.state.signed_in = signed_in;
+            }
             i.state.error = error.clone().map(ErrorView::other);
             i.refresh_error = None;
-            (i.account, i.state.clone())
+            (acct_gen, i.state.clone())
         };
         drop(account_lock);
         (self.emit)(&state);
-        if let (Some(token), Ok(rt)) = (token, tokio::runtime::Handle::try_current()) {
-            // Best effort, in the background: the local change never waits for the server.
-            let base = self.base.clone();
-            rt.spawn(async move { auth::logout_with(&base, &token).await });
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            for token in tokens {
+                let base = self.base.clone();
+                rt.spawn(async move { auth::logout_with(&base, &token).await });
+            }
         }
         Some(Changed {
             account,
+            #[cfg(test)]
             signed_in,
             error,
         })
@@ -2151,8 +2954,9 @@ impl Core {
         true
     }
 
-    /// Puts a device sign-in's session in place and saves its tokens, unless the account
+    /// Test only: puts a device sign-in's session in place and saves its tokens, unless the account
     /// changed since the sign-in began under `since`. Returns the new account count.
+    #[cfg(test)]
     fn install_signed_in(self: &Arc<Self>, session: Session, since: u64) -> Res<u64> {
         let ended = session.ended();
         let c = self
@@ -2165,10 +2969,66 @@ impl Core {
         Ok(c.account)
     }
 
+    /// Installs all persisted accounts loaded on startup. Defaults selection to All Accounts.
+    fn install_loaded_accounts(self: &Arc<Self>, loaded: Vec<LoadedAccount>, since: u64) -> bool {
+        let account_lock = self
+            .side_effects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (installed, state, watches) = {
+            let mut i = self.lock();
+            if i.account != since || !i.slots.is_empty() {
+                return false;
+            }
+            if loaded.is_empty() {
+                i.state.starting = false;
+                i.rebuild();
+                (false, i.state.clone(), Vec::new())
+            } else {
+                let mut watches = Vec::new();
+                for entry in loaded {
+                    i.account += 1;
+                    let acct_gen = i.account;
+                    let auth_method = entry.meta.auth_method;
+                    let session = Arc::new(entry.session);
+                    if let Some(ended) = session.ended() {
+                        watches.push((ended, acct_gen));
+                    }
+                    let client =
+                        Client::new(self.base.clone(), session.clone() as Arc<dyn Credentials>);
+                    let store_key = entry.persisted.then(|| entry.meta.key.clone());
+                    i.slots.push(AccountSlot {
+                        id: entry.meta.key,
+                        store_key,
+                        persisted: entry.persisted,
+                        auth_method,
+                        expired: false,
+                        cached_user_id: entry.meta.user_id,
+                        cached_login: entry.meta.login,
+                        session: Some(session),
+                        client: Some(client),
+                        data: Data::default(),
+                        account: acct_gen,
+                    });
+                }
+                i.state.starting = false;
+                i.state.selected_account_id = None;
+                i.state.org_id = None;
+                i.scope_account_all = false;
+                i.rebuild();
+                (true, i.state.clone(), watches)
+            }
+        };
+        drop(account_lock);
+        (self.emit)(&state);
+        for (ended, acct_gen) in watches {
+            self.watch_session(Some(ended), acct_gen);
+        }
+        installed
+    }
+
     /// Waits, in the background, for the session installed as `account` to end, then ends
-    /// the account with it. Whatever ends the session (a refresh 401 inside any command or
-    /// refresh, a sign-out, a replacement), this runs once, and only the server's end of a
-    /// session still in place changes anything.
+    /// or marks expired that slot.
     fn watch_session(self: &Arc<Self>, ended: Option<watch::Receiver<bool>>, account: u64) {
         let (Some(mut ended), Ok(rt)) = (ended, tokio::runtime::Handle::try_current()) else {
             return;
@@ -2184,19 +3044,86 @@ impl Core {
     }
 
     /// When the session installed as `account` is still in place and ended on the server
-    /// (a refresh got 401), the account ends here too: the same change as a sign-out,
-    /// without the logout call. After a sign-out or a replacement the count has moved on
-    /// and this does nothing.
+    /// (a refresh got 401): if it is the sole account, ends cleanly to sign-in; if other
+    /// accounts remain signed in, marks only this slot expired.
     fn end_session(&self, account: u64) {
         self.step("session ended");
-        let ended = self
-            .read_in(account, |i| {
-                i.session.as_ref().is_some_and(|s| s.is_signed_out())
-            })
-            .unwrap_or(false);
-        if ended {
-            self.transition(Some(account), Next::Nobody);
+        let (ended, total_slots) = {
+            let g = self.lock();
+            let Some(idx) = g.slot_index_for_account(account) else {
+                return;
+            };
+            let is_dead = g.slots[idx]
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_signed_out());
+            (is_dead, g.slots.len())
+        };
+        if !ended {
+            return;
         }
+        if total_slots <= 1 {
+            self.transition(Some(account), Next::Nobody);
+        } else {
+            self.expire_slot(account);
+        }
+    }
+
+    fn expire_slot(&self, account: u64) {
+        let account_lock = self
+            .side_effects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = {
+            let mut i = self.lock();
+            let Some(idx) = i.slot_index_for_account(account) else {
+                return;
+            };
+            if i.slots.len() <= 1 {
+                drop(i);
+                drop(account_lock);
+                self.transition(Some(account), Next::Nobody);
+                return;
+            }
+            let slot_id = i.slots[idx].id.clone();
+            let is_api_key = i.slots[idx].auth_method == AuthMethod::ApiKey;
+            let store_key = i.slots[idx].store_key.clone();
+            i.account += 1;
+            let next_gen = i.account;
+            let slot = &mut i.slots[idx];
+            slot.expired = true;
+            slot.client = None;
+            slot.session = None;
+            slot.account = next_gen;
+            slot.data.machines.clear();
+            let removed_ids: HashSet<String> = slot
+                .data
+                .open_probes
+                .keys()
+                .map(|(m, _)| m.clone())
+                .chain(slot.data.repos.keys().cloned())
+                .collect();
+            if is_api_key && let (Some(store), Some(key)) = (self.account_store.get(), &store_key) {
+                let _ = store.remove(key);
+                i.slots[idx].store_key = None;
+            }
+            let remaining_ids: HashSet<String> = i
+                .slots
+                .iter()
+                .filter(|s| !s.expired)
+                .flat_map(|s| s.data.machines.iter().map(|m| m.id.clone()))
+                .collect();
+            i.state.next_steps.retain(|s| {
+                !removed_ids.contains(&s.sandbox_id) || remaining_ids.contains(&s.sandbox_id)
+            });
+            if i.progress_slot.as_deref() == Some(&slot_id) {
+                i.clear_progress();
+            }
+            i.rebuild();
+            i.state.clone()
+        };
+        drop(account_lock);
+        (self.emit)(&state);
     }
 
     /// The app is quitting: clears a copied secret whose clearing is still pending, such as
@@ -2250,15 +3177,21 @@ impl Core {
 
     pub async fn start(self: &Arc<Self>) {
         let base = self.base.clone();
-        self.start_with(move || Session::load(&base), Ade::detect)
-            .await;
+        let env_key = std::env::var("INSTABOX_API_KEY").ok();
+        let store = self
+            .account_store
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(crate::auth::KeyringAccountStore));
+        self.start_with_accounts(
+            move || auth::load_accounts_from(&base, env_key, store),
+            Ade::detect,
+        )
+        .await;
     }
 
-    /// `start` with `load`, the read of the saved session, and `detect`, which finds an ADE's
-    /// desktop app. The session is read and put in place while the apps are looked for, which
-    /// can take seconds, so the popover shows the signed-in view or the sign-in as soon as the
-    /// read ends. The state is `starting` until then. The first refresh runs once both are
-    /// done, as before, so it starts with the apps known.
+    /// Single-account `start` helper used by existing unit tests.
+    #[cfg(test)]
     async fn start_with(
         self: &Arc<Self>,
         load: impl FnOnce() -> Option<Session> + Send + 'static,
@@ -2278,11 +3211,8 @@ impl Core {
         };
         let installed = async {
             match tokio::task::spawn_blocking(load).await.ok().flatten() {
-                // Installing it ends `starting` (`transition`), and so does any other account
-                // change that came first.
                 Some(s) => self.install_session(s, since),
                 None => {
-                    // Nothing saved, or the keychain did not read: the sign-in shows now.
                     self.update(|i| i.state.starting = false);
                     false
                 }
@@ -2295,108 +3225,305 @@ impl Core {
         }
     }
 
-    /// Reads machines, and with `full` also the account, templates, snapshots and the
-    /// desktop ADE versions. Lists only; nothing here runs a command on a sandbox.
-    pub async fn refresh(self: &Arc<Self>, full: bool) -> Vec<SyncJob> {
-        self.refresh_listed(full).await.0
-    }
-
-    /// `refresh`, also with the ids of every sandbox of the account when its whole machine
-    /// list came back (every page). None when the list failed or the account changed meanwhile.
-    async fn refresh_listed(self: &Arc<Self>, full: bool) -> (Vec<SyncJob>, Option<Listed>) {
-        let Ok((client, account, no_me)) = self.signed_in_with(|i| i.data.me.is_none()) else {
-            return (Vec::new(), None);
-        };
-        let full = full || no_me;
-        let steps_before: HashSet<String> = self
-            .read_in(account, |i| {
-                i.state
-                    .next_steps
-                    .iter()
-                    .map(|s| s.sandbox_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let machines = if full {
-            self.read_again_on_no_answer("machines", || client.machines())
-                .await
-        } else {
-            client.machines().await
-        };
-        let account_reads = if full {
-            let (me, orgs, templates, snapshots) = tokio::join!(
-                self.read_again_on_no_answer("me", || client.me()),
-                client.orgs(),
-                client.templates(),
-                client.snapshots()
-            );
-            let (found, apps) = tokio::join!(detect_local(), self.detect_apps());
-            Some((me, orgs, templates, snapshots, found, apps))
-        } else {
-            None
-        };
-        let was_full = account_reads.is_some();
-        let user = match &account_reads {
-            Some((Ok(me), ..)) => Some(me.user_id),
-            _ => self
-                .read_in(account, |i| i.data.me.as_ref().map(|m| m.user_id))
-                .flatten(),
-        };
-        let connected = self.load_connected(user, account).await;
-        // When the account changed while the reads were in flight, they are not its data.
-        let jobs = self.update_in(account, |i| {
-            let mut failure: Option<ErrorView> = None;
-            if let Some((user, set, problem)) = connected {
-                i.data.use_connected(user, set);
-                if let Some(e) = problem {
-                    // Shown once: the list is loaded again only for another user.
-                    i.state.error = Some(ErrorView::other(e));
+    async fn start_with_accounts(
+        self: &Arc<Self>,
+        load: impl FnOnce() -> Vec<LoadedAccount> + Send + 'static,
+        detect: fn(Ade) -> Option<String>,
+    ) {
+        let since = self.account();
+        let apps = async {
+            let (found, apps) = tokio::join!(detect_each(ade::local(), detect), self.detect_apps());
+            self.update(|i| {
+                for (ade, v) in found {
+                    i.state.set_desktop(ade, v);
                 }
-            }
-            let mut listed = None;
-            match machines {
-                Ok(m) => {
-                    i.state.progress = prune_progress(i.state.progress.take(), &m);
-                    prune_next_steps(&mut i.state.next_steps, &steps_before, &m);
-                    listed = Some(Listed {
-                        account,
-                        ids: m.iter().map(|m| m.id.clone()).collect(),
-                    });
-                    i.data.machines = m;
-                }
-                Err(e) => failure = Some(e.into()),
-            }
-            let mut found = Vec::new();
-            if let Some((me, orgs, templates, snapshots, desktop, apps)) = account_reads {
                 for (ade, v) in apps {
                     i.state.set_app(ade, v);
                 }
-                match me {
-                    Ok(v) => i.data.me = Some(v),
-                    Err(e) => failure = Some(e.into()),
-                }
-                if let Ok(v) = orgs {
-                    i.data.orgs = v;
-                }
-                if let Ok(v) = templates {
-                    i.data.templates = v;
-                }
-                if let Ok(v) = snapshots {
-                    i.data.snapshots = v;
-                }
-                found = desktop;
+            });
+        };
+        let installed = async {
+            let loaded = tokio::task::spawn_blocking(load)
+                .await
+                .ok()
+                .unwrap_or_default();
+            self.install_loaded_accounts(loaded, since)
+        };
+        let ((), installed) = tokio::join!(apps, installed);
+        if installed {
+            self.refresh_and_sync(true).await;
+            self.refresh_mcp().await;
+        }
+    }
+
+    /// Reads machines, and with `full` also the account, templates, snapshots and the
+    /// desktop ADE versions. Lists only; nothing here runs a command on a sandbox.
+    pub async fn refresh(self: &Arc<Self>, full: bool) -> Vec<SyncJob> {
+        self.refresh_listed_many(full).await.0
+    }
+
+    async fn refresh_listed_many(self: &Arc<Self>, full: bool) -> (Vec<SyncJob>, Vec<Listed>) {
+        struct SlotTarget {
+            slot_id: String,
+            account: u64,
+            client: Client,
+            full: bool,
+            auth_method: AuthMethod,
+            store_key: Option<String>,
+            persisted: bool,
+            steps_before: HashSet<String>,
+            existing_user: Option<i64>,
+        }
+        let targets: Vec<SlotTarget> = {
+            let g = self.lock();
+            g.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    if slot.expired {
+                        return None;
+                    }
+                    let client = slot.client.clone()?;
+                    let other_machines: HashSet<&str> = g
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != idx)
+                        .flat_map(|(_, other)| other.data.machines.iter().map(|m| m.id.as_str()))
+                        .collect();
+                    let steps_before = g
+                        .state
+                        .next_steps
+                        .iter()
+                        .filter(|s| !other_machines.contains(s.sandbox_id.as_str()))
+                        .map(|s| s.sandbox_id.clone())
+                        .collect();
+                    Some(SlotTarget {
+                        slot_id: slot.id.clone(),
+                        account: slot.account,
+                        client,
+                        full: full || slot.data.me.is_none(),
+                        auth_method: slot.auth_method,
+                        store_key: slot.store_key.clone(),
+                        persisted: slot.persisted,
+                        steps_before,
+                        existing_user: slot
+                            .data
+                            .me
+                            .as_ref()
+                            .map(|m| m.user_id)
+                            .or(slot.cached_user_id),
+                    })
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let any_full = targets.iter().any(|t| t.full);
+
+        let fetch_all = futures_util::future::join_all(targets.into_iter().map(|t| {
+            let core = self.clone();
+            async move {
+                let machines = if t.full {
+                    core.read_again_on_no_answer("machines", || t.client.machines())
+                        .await
+                } else {
+                    t.client.machines().await
+                };
+                let account_reads = if t.full {
+                    let (me, orgs, templates, snapshots) = tokio::join!(
+                        core.read_again_on_no_answer("me", || t.client.me()),
+                        t.client.orgs(),
+                        t.client.templates(),
+                        t.client.snapshots()
+                    );
+                    Some((me, orgs, templates, snapshots))
+                } else {
+                    None
+                };
+                let user = match &account_reads {
+                    Some((Ok(me), ..)) => Some(me.user_id),
+                    _ => core
+                        .read_in(t.account, |r| r.data().me.as_ref().map(|m| m.user_id))
+                        .flatten()
+                        .or(t.existing_user),
+                };
+                let connected = core.load_connected(user, t.account).await;
+                (t, machines, account_reads, connected)
             }
-            i.rebuild();
-            // A failed poll is silent; only a full read shows its failure, and its success
-            // clears it.
-            if was_full {
-                i.end_full_refresh(failure);
+        }));
+        let local_fut = async {
+            if any_full {
+                Some(tokio::join!(detect_local(), self.detect_apps()))
+            } else {
+                None
             }
-            let jobs = i.set_desktop_versions(found);
-            i.session_flags();
-            (jobs, listed)
-        });
-        jobs.unwrap_or_default()
+        };
+        let (slot_results, local_apps) = tokio::join!(fetch_all, local_fut);
+
+        let is_unauth = |err: &crate::api::Error, method: AuthMethod| {
+            err.status == 401
+                || err.code == "unauthenticated"
+                || (method == AuthMethod::ApiKey && err.code == "api_key_no_refresh")
+        };
+
+        let mut meta_updates: Vec<StoredAccountMeta> = Vec::new();
+        let mut to_expire: Vec<u64> = Vec::new();
+
+        let (jobs, listed, state) = {
+            let mut g = self.lock();
+            let mut failure: Option<ErrorView> = None;
+            let mut had_success_full = false;
+            let mut listed_out = Vec::new();
+
+            if let Some((_, apps)) = &local_apps {
+                for (ade, v) in apps {
+                    g.state.set_app(*ade, v.clone());
+                }
+            }
+
+            for (t, machines, account_reads, connected) in slot_results {
+                let Some(idx) = g.slot_index_for_account(t.account) else {
+                    continue;
+                };
+                let machines_unauth = machines
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| is_unauth(e, t.auth_method));
+                let me_unauth = account_reads
+                    .as_ref()
+                    .and_then(|(me, ..)| me.as_ref().err())
+                    .is_some_and(|e| is_unauth(e, t.auth_method));
+                if (t.auth_method == AuthMethod::ApiKey && (machines_unauth || me_unauth))
+                    || (machines_unauth && me_unauth)
+                {
+                    to_expire.push(t.account);
+                    continue;
+                }
+
+                let mut slot_failed = false;
+                if let Some((user, set, problem)) = connected {
+                    g.slots[idx].data.use_connected(user, set);
+                    if let Some(e) = problem {
+                        g.state.error = Some(ErrorView::other(e));
+                    }
+                }
+                match machines {
+                    Ok(m) => {
+                        if g.progress_slot.is_none()
+                            || g.progress_slot.as_deref() == Some(t.slot_id.as_str())
+                        {
+                            let other_machines: HashSet<String> = g
+                                .slots
+                                .iter()
+                                .enumerate()
+                                .filter(|(j, s)| *j != idx && !s.expired)
+                                .flat_map(|(_, s)| s.data.machines.iter().map(|m| m.id.clone()))
+                                .collect();
+                            let belongs_other = g
+                                .state
+                                .progress
+                                .as_ref()
+                                .and_then(|p| p.machine_id.as_ref())
+                                .is_some_and(|pid| other_machines.contains(pid));
+                            if !belongs_other {
+                                g.state.progress = prune_progress(g.state.progress.take(), &m);
+                                if g.state.progress.is_none() {
+                                    g.progress_slot = None;
+                                }
+                            }
+                        }
+                        let mut other_m = HashSet::new();
+                        for (j, s) in g.slots.iter().enumerate() {
+                            if j != idx && !s.expired {
+                                other_m.extend(s.data.machines.iter().map(|m| m.id.clone()));
+                            }
+                        }
+                        let before_for_slot: HashSet<String> = t
+                            .steps_before
+                            .into_iter()
+                            .filter(|id| !other_m.contains(id))
+                            .collect();
+                        prune_next_steps(&mut g.state.next_steps, &before_for_slot, &m);
+                        listed_out.push(Listed {
+                            account: t.account,
+                            ids: m.iter().map(|m| m.id.clone()).collect(),
+                        });
+                        g.slots[idx].data.machines = m;
+                    }
+                    Err(e) => {
+                        slot_failed = true;
+                        failure = Some(e.into());
+                    }
+                }
+                if let Some((me, orgs, templates, snapshots)) = account_reads {
+                    match me {
+                        Ok(v) => {
+                            let new_uid = Some(v.user_id);
+                            let new_login = Some(v.login.clone());
+                            if (g.slots[idx].cached_user_id != new_uid
+                                || g.slots[idx].cached_login != new_login)
+                                && let Some(key) = &t.store_key
+                                && t.persisted
+                            {
+                                meta_updates.push(StoredAccountMeta {
+                                    key: key.clone(),
+                                    auth_method: t.auth_method,
+                                    user_id: new_uid,
+                                    login: new_login.clone(),
+                                });
+                            }
+                            g.slots[idx].cached_user_id = new_uid;
+                            g.slots[idx].cached_login = new_login;
+                            g.slots[idx].data.me = Some(v);
+                        }
+                        Err(e) => {
+                            slot_failed = true;
+                            failure = Some(e.into());
+                        }
+                    }
+                    if let Ok(v) = orgs {
+                        g.slots[idx].data.orgs = v;
+                    }
+                    if let Ok(v) = templates {
+                        g.slots[idx].data.templates = v;
+                    }
+                    if let Ok(v) = snapshots {
+                        g.slots[idx].data.snapshots = v;
+                    }
+                }
+                if t.full && !slot_failed {
+                    had_success_full = true;
+                }
+            }
+
+            g.rebuild();
+            if any_full {
+                let effective_failure = if had_success_full { None } else { failure };
+                g.end_full_refresh(effective_failure);
+            }
+            let jobs = if let Some((desktop, _)) = local_apps {
+                g.set_desktop_versions(desktop)
+            } else {
+                Vec::new()
+            };
+            g.session_flags();
+            (jobs, listed_out, g.state.clone())
+        };
+
+        (self.emit)(&state);
+
+        if let Some(store) = self.account_store.get() {
+            for meta in meta_updates {
+                let _ = store.update_meta(&meta);
+            }
+        }
+        for expired_account in to_expire {
+            self.expire_slot(expired_account);
+        }
+
+        (jobs, listed)
     }
 
     /// A full refresh's `read` of `what`, once more after `REFRESH_RETRY` when it got no answer
@@ -2428,7 +3555,10 @@ impl Core {
         user: Option<i64>,
         account: u64,
     ) -> Option<(i64, HashSet<String>, Option<String>)> {
-        let user = user.filter(|u| self.lock().data.connected_user != Some(*u))?;
+        let user = user?;
+        if self.read_in(account, |r| r.data().connected_user == Some(user)) != Some(false) {
+            return None;
+        }
         let store = self.connected.clone();
         let core = self.clone();
         let r = tokio::task::spawn_blocking(move || store.load_checked(user, &core.gate(account)))
@@ -2471,35 +3601,48 @@ impl Core {
     /// full one (at startup, at sign-in and every few minutes) also renews the tokens of the
     /// SSH hosts in the background.
     pub async fn refresh_and_sync(self: &Arc<Self>, full: bool) {
-        let gone = self.refresh_and_find_gone(full).await;
+        let gone = self.refresh_and_find_gone_many(full).await;
         if full {
             let core = self.clone();
-            tokio::spawn(async move { core.renew_ssh_hosts(gone).await });
+            tokio::spawn(async move { core.renew_ssh_hosts_for_all(gone).await });
         }
     }
 
-    /// `refresh` and its syncs. A full one also finds the SSH hosts (Orca, Paseo) whose sandbox the
-    /// account's whole machine list no longer has. Only hosts written before the list was read
-    /// count: one written since may be of a sandbox made after it. None when the list failed,
-    /// was not whole, or the account changed. A full one reads Later on the GitHub sign-in and
-    /// Done on the next steps too (`load_github_later`, `load_steps_done`).
-    async fn refresh_and_find_gone(self: &Arc<Self>, full: bool) -> Option<Gone> {
+    /// `refresh` and its syncs across every active account. A full refresh finds SSH hosts whose
+    /// sandbox each account's whole machine list no longer has, and reads Later / Done settings.
+    async fn refresh_and_find_gone_many(self: &Arc<Self>, full: bool) -> Vec<Gone> {
         let before = if full { self.host_ids().await } else { None };
-        let (jobs, listed) = self.refresh_listed(full).await;
+        let (jobs, listed) = self.refresh_listed_many(full).await;
         self.spawn_sync(jobs);
-        if full && let Some(l) = &listed {
-            self.load_github_later(l).await;
-            self.load_steps_done(l).await;
+        if full {
+            for l in &listed {
+                self.load_github_later(l).await;
+                self.load_steps_done(l).await;
+            }
         }
-        let (before, listed) = (before?, listed?);
-        Some(Gone {
-            account: listed.account,
-            ids: before
-                .into_iter()
-                .filter(|id| !listed.ids.contains(id))
-                .collect(),
-            listed: listed.ids,
-        })
+        let Some(before) = before else {
+            return Vec::new();
+        };
+        listed
+            .into_iter()
+            .map(|l| Gone {
+                account: l.account,
+                ids: before
+                    .iter()
+                    .filter(|id| !l.ids.contains(*id))
+                    .cloned()
+                    .collect(),
+                listed: l.ids,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    async fn refresh_and_find_gone(self: &Arc<Self>, full: bool) -> Option<Gone> {
+        self.refresh_and_find_gone_many(full)
+            .await
+            .into_iter()
+            .next()
     }
 
     /// The sandbox ids of the SSH hosts InstaADE wrote, of every account; None when the file
@@ -2554,7 +3697,7 @@ impl Core {
     /// user (`ssh_config::SyncedStore`). The hosts file is shared with other accounts, and a
     /// host of another account must keep its own token.
     fn token_store(&self, account: u64) -> ssh_config::SyncedStore<&dyn SshTokenStore> {
-        let owner = self.read_in(account, |i| i.data.user()).flatten();
+        let owner = self.read_in(account, |i| i.data().user()).flatten();
         ssh_config::SyncedStore::new(&*self.ssh, self.home.clone(), owner)
     }
 
@@ -2573,27 +3716,13 @@ impl Core {
         }
     }
 
-    /// Keeps every SSH host InstaADE wrote (Orca, Paseo) working without a click. For each sandbox
-    /// with a host, a stored background token with fewer than 7 days left, or none, is renewed
-    /// the way `ssh::token` makes one, and the token store rewrites the host's `User` as it
-    /// saves it. So a host an older release wrote with the ordinary token gets the background
-    /// one at the first pass, and keeps its alias. The ordinary token is not renewed here: no
-    /// host holds it. A token with 7 days or more is left alone. Tokens are made over the API
-    /// only, so no sandbox wakes. A sandbox the API no longer has loses its host. Every write goes through
-    /// the gate of the account the pass began under, so nothing happens once it changed. A
-    /// failure is logged and tried again on the next full refresh; the popover never shows it.
-    /// A host that could not take a new token keeps the stored token behind, so the next pass
-    /// makes another one and tries again, and a host that fell behind the stored token gets
-    /// it. The hosts in `gone` (their sandbox is not in the account's whole machine list) are
-    /// removed instead, whatever their token. One pass runs at a time. Returns what it logged.
-    ///
-    /// The file holds the hosts of every account of this computer, so a pass touches only the
-    /// signed-in account's own: those that name its user id. One that names no account (an
-    /// older release wrote it) becomes its own first when the whole machine list has its
-    /// sandbox (`ssh_config::claim_host`). Else it stays as it is: it may be another account's,
-    /// so it is never removed for not being listed. A host of another account stays byte for
-    /// byte, until that account signs in again. Without the account's user id, nothing changes.
+    #[cfg(test)]
     async fn renew_ssh_hosts(self: &Arc<Self>, gone: Option<Gone>) -> Vec<String> {
+        self.renew_ssh_hosts_for_all(gone.into_iter().collect())
+            .await
+    }
+
+    async fn renew_ssh_hosts_for_all(self: &Arc<Self>, gone_list: Vec<Gone>) -> Vec<String> {
         use std::sync::atomic::Ordering::SeqCst;
         let mut logged = Vec::new();
         let mut log = |line: String| {
@@ -2610,12 +3739,23 @@ impl Core {
             }
         }
         let _done = Done(&self.renewing);
-        let Ok((client, account, user)) = self.signed_in_with(|i| i.data.user()) else {
-            return logged;
+        let targets: Vec<(Client, u64, i64)> = {
+            let g = self.lock();
+            g.slots
+                .iter()
+                .filter_map(|s| {
+                    if s.expired {
+                        return None;
+                    }
+                    let client = s.client.clone()?;
+                    let user = s.data.user()?;
+                    Some((client, s.account, user))
+                })
+                .collect()
         };
-        let Some(user) = user else {
+        if targets.is_empty() {
             return logged;
-        };
+        }
         let home = self.home.clone();
         let hosts = match tokio::task::spawn_blocking(move || ssh_config::hosts(&home)).await {
             Ok(Ok(hosts)) => hosts,
@@ -2627,92 +3767,90 @@ impl Core {
             }
             Err(_) => return logged,
         };
-        let gate = self.gate(account);
-        let margin = chrono::Duration::days(HOST_TOKEN_RENEW_DAYS);
-        // Only the list of the account this pass runs for.
-        let (gone, listed): (HashSet<String>, HashSet<String>) = gone
-            .filter(|g| g.account == account)
-            .map(|g| (g.ids.into_iter().collect(), g.listed))
-            .unwrap_or_default();
-        for host in hosts {
-            if self.account() != account {
-                return logged;
-            }
-            let id = host.id;
-            match host.account {
-                Some(a) if a == user => {}
-                // Another account's host.
-                Some(_) => continue,
-                // An older release's host: this account's once its list has the sandbox.
-                None if listed.contains(&id) => {
-                    self.step("claim");
-                    let home = self.home.clone();
-                    match guarded(&gate, || ssh_config::claim_host(&home, &id, user)) {
-                        Some(Ok(_)) => {}
-                        Some(Err(e)) => {
-                            log(format!(
-                                "SSH host of sandbox {id}: could not name its account: {e:#}"
-                            ));
-                            continue;
+        let mut handled_legacy: HashSet<String> = HashSet::new();
+        for (client, account, user) in targets {
+            let gate = self.gate(account);
+            let margin = chrono::Duration::days(HOST_TOKEN_RENEW_DAYS);
+            let (gone, listed): (HashSet<String>, HashSet<String>) = gone_list
+                .iter()
+                .find(|g| g.account == account)
+                .map(|g| (g.ids.iter().cloned().collect(), g.listed.clone()))
+                .unwrap_or_default();
+            for host in &hosts {
+                if !self.has_account(account) {
+                    break;
+                }
+                let id = host.id.clone();
+                match host.account {
+                    Some(a) if a == user => {}
+                    Some(_) => continue,
+                    None if !handled_legacy.contains(&id) && listed.contains(&id) => {
+                        self.step("claim");
+                        let home = self.home.clone();
+                        match guarded(&gate, || ssh_config::claim_host(&home, &id, user)) {
+                            Some(Ok(_)) => {
+                                handled_legacy.insert(id.clone());
+                            }
+                            Some(Err(e)) => {
+                                log(format!(
+                                    "SSH host of sandbox {id}: could not name its account: {e:#}"
+                                ));
+                                continue;
+                            }
+                            None => break,
                         }
-                        None => return logged,
                     }
+                    None => continue,
                 }
-                None => continue,
-            }
-            self.step("renew");
-            if gone.contains(&id) {
-                let home = self.home.clone();
-                if let Some(Err(e)) = guarded(&gate, || ssh_config::remove_host(&home, &id)) {
-                    log(format!(
-                        "SSH host of sandbox {id}: could not remove it: {e:#}"
-                    ));
-                }
-                continue;
-            }
-            let kind = Kind::Background;
-            let store = ssh_config::SyncedStore::new(&*self.ssh, self.home.clone(), Some(user));
-            match ssh::token_and_save(&client, &store, &id, kind, &gate, margin).await {
-                // The store refused the new token, as it does when the host cannot take it. The
-                // host may hold it all the same (it is written before the keychain), so an
-                // ordinary token in place of a background one is still said once.
-                Ok((t, Err(e))) => {
-                    self.note_ordinary(kind, &t);
-                    log(format!("SSH host of sandbox {id}: {e}"));
-                }
-                // The host holds the token in use, also when it fell behind the stored one, or
-                // holds the ordinary token an older release put there.
-                Ok((t, Ok(()))) => {
-                    self.note_ordinary(kind, &t);
+                self.step("renew");
+                if gone.contains(&id) {
                     let home = self.home.clone();
-                    if let Some(Err(e)) =
-                        guarded(&gate, || ssh_config::update_login(&home, &id, &t, user))
-                    {
+                    if let Some(Err(e)) = guarded(&gate, || ssh_config::remove_host(&home, &id)) {
                         log(format!(
-                            "SSH host of sandbox {id}: could not update it: {e:#}"
+                            "SSH host of sandbox {id}: could not remove it: {e:#}"
                         ));
                     }
+                    continue;
                 }
-                // Gone only when the sandbox itself is gone too, not on any 404.
-                Err(e) if matches!(e.status, 404 | 410) => match client.machine(&id).await {
-                    Err(e) if matches!(e.status, 404 | 410) => {
+                let kind = Kind::Background;
+                let store = ssh_config::SyncedStore::new(&*self.ssh, self.home.clone(), Some(user));
+                match ssh::token_and_save(&client, &store, &id, kind, &gate, margin).await {
+                    Ok((t, Err(e))) => {
+                        self.note_ordinary(kind, &t);
+                        log(format!("SSH host of sandbox {id}: {e}"));
+                    }
+                    Ok((t, Ok(()))) => {
+                        self.note_ordinary(kind, &t);
                         let home = self.home.clone();
-                        if let Some(Err(e)) = guarded(&gate, || ssh_config::remove_host(&home, &id))
+                        if let Some(Err(e)) =
+                            guarded(&gate, || ssh_config::update_login(&home, &id, &t, user))
                         {
                             log(format!(
-                                "SSH host of sandbox {id}: could not remove it: {e:#}"
+                                "SSH host of sandbox {id}: could not update it: {e:#}"
                             ));
                         }
                     }
-                    _ => log(format!(
+                    Err(e) if matches!(e.status, 404 | 410) => match client.machine(&id).await {
+                        Err(e) if matches!(e.status, 404 | 410) => {
+                            let home = self.home.clone();
+                            if let Some(Err(e)) =
+                                guarded(&gate, || ssh_config::remove_host(&home, &id))
+                            {
+                                log(format!(
+                                    "SSH host of sandbox {id}: could not remove it: {e:#}"
+                                ));
+                            }
+                        }
+                        _ => log(format!(
+                            "SSH host of sandbox {id}: could not renew its token: {}",
+                            e.message
+                        )),
+                    },
+                    Err(e) => log(format!(
                         "SSH host of sandbox {id}: could not renew its token: {}",
                         e.message
                     )),
-                },
-                Err(e) => log(format!(
-                    "SSH host of sandbox {id}: could not renew its token: {}",
-                    e.message
-                )),
+                }
             }
         }
         logged
@@ -2728,7 +3866,7 @@ impl Core {
     /// One sync per running connected sandbox. This exec follows a version change; it is
     /// not a timer. A sandbox that cannot be updated shows `updatePending`; nothing retries.
     async fn sync_all(&self, job: SyncJob) {
-        let Some(client) = self.read_in(job.account, |i| i.client.clone()).flatten() else {
+        let Some(client) = self.read_in(job.account, |i| i.client().cloned()).flatten() else {
             return;
         };
         for id in &job.ids {
@@ -2739,14 +3877,14 @@ impl Core {
 
     fn record_sync(&self, id: &str, desktop: &str, outcome: Option<&SyncOutcome>, account: u64) {
         self.update_in(account, |i| {
-            i.data.record_sync(id, desktop, outcome);
+            i.data_mut().record_sync(id, desktop, outcome);
             i.rebuild();
         });
     }
 
     fn record_version(&self, id: &str, version: &str, account: u64) {
         self.update_in(account, |i| {
-            i.data.set_version(id, version);
+            i.data_mut().set_version(id, version);
             i.rebuild();
         });
     }
@@ -2772,7 +3910,13 @@ impl Core {
         let mut last_full = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if last.elapsed() < refresh_interval(window_visible()) || !self.state().signed_in {
+            if last.elapsed() < refresh_interval(window_visible())
+                || !self
+                    .lock()
+                    .slots
+                    .iter()
+                    .any(|s| !s.expired && s.client.is_some())
+            {
                 continue;
             }
             last = Instant::now();
@@ -2786,43 +3930,422 @@ impl Core {
 
     // ---- account ----
 
-    /// A device sign-in. It is a flow of the account it began under (usually none): when
-    /// another account change happens first, it shows nothing, opens nothing and installs
-    /// nothing.
+    /// A device sign-in. Adds the account alongside existing signed-in accounts (or updates the
+    /// matching `user_id` slot in place). Cancellable via `cancel_sign_in` without disturbing
+    /// already signed-in accounts.
     pub async fn sign_in(self: &Arc<Self>, provider: Provider) -> Res<()> {
-        let since = self.account();
-        match self.sign_in_inner(provider, since).await {
-            Ok(_) => {
+        let (seq, mut cancel_rx) = {
+            let mut i = self.lock();
+            if let Some(prev) = i.sign_in_cancel.take() {
+                let _ = prev.send(true);
+            }
+            i.sign_in_seq += 1;
+            let seq = i.sign_in_seq;
+            let (tx, rx) = watch::channel(false);
+            i.sign_in_cancel = Some(tx);
+            i.state.sign_in_code = None;
+            i.state.error = None;
+            (seq, rx)
+        };
+        let res = self.sign_in_multi(provider, seq, &mut cancel_rx).await;
+        {
+            let mut i = self.lock();
+            if i.sign_in_seq == seq {
+                i.sign_in_cancel = None;
+            }
+        }
+        match res {
+            Ok(true) => {
                 self.refresh_and_sync(true).await;
                 self.refresh_mcp().await;
                 Ok(())
             }
+            Ok(false) => Ok(()),
             Err(e) => {
-                self.update_in(since, |i| i.state.sign_in_code = None);
-                self.settle_in(since, Err(e))
+                let state = {
+                    let mut i = self.lock();
+                    if i.sign_in_seq == seq {
+                        i.state.sign_in_code = None;
+                        i.settle::<()>(&Err(e.clone()));
+                        Some(i.state.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(state) = state {
+                    (self.emit)(&state);
+                }
+                Err(e)
             }
         }
     }
 
-    async fn sign_in_inner(self: &Arc<Self>, provider: Provider, since: u64) -> Res<u64> {
-        let start = auth::start(&self.base, provider)
-            .await
-            .map_err(|e| ErrorView::from_auth(&e))?;
+    async fn sign_in_multi(
+        self: &Arc<Self>,
+        provider: Provider,
+        seq: u64,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Res<bool> {
+        let start = tokio::select! {
+            _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
+            r = auth::start(&self.base, provider) => r.map_err(|e| ErrorView::from_auth(&e))?,
+        };
         let code = start.user_code.clone();
-        self.update_in(since, |i| i.show_sign_in_code(code))
-            .ok_or_else(account_changed)?;
-        self.open_for(since, start.browser_url())?;
-        let session = auth::poll(&self.base, &start)
-            .await
-            .map_err(|e| ErrorView::from_auth(&e))?;
-        self.install_signed_in(session, since)
+        let state = {
+            let mut i = self.lock();
+            if i.sign_in_seq != seq || *cancel_rx.borrow() {
+                return Ok(false);
+            }
+            i.show_sign_in_code(code);
+            i.state.clone()
+        };
+        (self.emit)(&state);
+        if !self.open_for_sign_in(seq, start.browser_url())? {
+            return Ok(false);
+        }
+        let swappable = Arc::new(SwappableStore::new());
+        let session = tokio::select! {
+            _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
+            r = auth::poll_with(&self.base, &start, swappable.clone(), tokio::time::sleep) => {
+                r.map_err(|e| ErrorView::from_auth(&e))?
+            }
+        };
+        let session = Arc::new(session);
+        let probe_client = Client::new(self.base.clone(), session.clone() as Arc<dyn Credentials>);
+        let me = tokio::select! {
+            _ = cancel_rx.wait_for(|v| *v) => {
+                session.retire();
+                return Ok(false);
+            }
+            r = self.read_again_on_no_answer("me", || probe_client.me()) => {
+                match r {
+                    Ok(me) => me,
+                    Err(e) => {
+                        session.retire();
+                        return Err(ErrorView::from(e));
+                    }
+                }
+            }
+        };
+        if *cancel_rx.borrow() || self.lock().sign_in_seq != seq {
+            session.retire();
+            return Ok(false);
+        }
+        Ok(self
+            .add_or_replace_account(session, me, Some(swappable), Some(seq))
+            .await?
+            .is_some())
     }
 
-    /// An account boundary: forgets the sign-in tokens, the MCP key and every SSH token,
+    fn open_for_sign_in(&self, seq: u64, url: &str) -> Res<bool> {
+        let _lock = self
+            .side_effects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.lock().sign_in_seq != seq {
+            return Ok(false);
+        }
+        (self.open)(url, None).map_err(ErrorView::other)?;
+        Ok(true)
+    }
+
+    /// Cancels an active device OAuth sign-in flow without disturbing already signed-in accounts.
+    pub fn cancel_sign_in(&self) {
+        self.update(|i| {
+            i.sign_in_seq += 1;
+            if let Some(tx) = i.sign_in_cancel.take() {
+                let _ = tx.send(true);
+            }
+            i.state.sign_in_code = None;
+            i.state.error = None;
+        });
+    }
+
+    /// Signs in with an API key, validates it against `/v1/me`, and adds or replaces the
+    /// matching account slot (deduplicated by `user_id`).
+    pub async fn sign_in_api_key(self: &Arc<Self>, key: &str) -> Res<()> {
+        let trimmed = key.trim().to_string();
+        if trimmed.is_empty() {
+            return self.settle(Err(ErrorView::other("Enter an API key")));
+        }
+        let seq = {
+            let mut i = self.lock();
+            if let Some(tx) = i.sign_in_cancel.take() {
+                let _ = tx.send(true);
+            }
+            i.sign_in_seq += 1;
+            i.state.sign_in_code = None;
+            i.state.error = None;
+            i.sign_in_seq
+        };
+        let session = Arc::new(Session::from_api_key(trimmed));
+        let client = Client::new(self.base.clone(), session.clone() as Arc<dyn Credentials>);
+        let me = match self.read_again_on_no_answer("me", || client.me()).await {
+            Ok(me) => me,
+            Err(e) => {
+                let view = if e.status == 401
+                    || e.code == "unauthenticated"
+                    || e.code == "api_key_no_refresh"
+                {
+                    ErrorView::other("Invalid API key. Check the key and try again.")
+                } else {
+                    ErrorView::from(e)
+                };
+                return self.settle(Err(view));
+            }
+        };
+        if let Err(e) = self
+            .add_or_replace_account(session, me, None, Some(seq))
+            .await
+        {
+            return self.settle(Err(e));
+        }
+        self.refresh_and_sync(true).await;
+        self.refresh_mcp().await;
+        Ok(())
+    }
+
+    async fn add_or_replace_account(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        me: Me,
+        swappable: Option<Arc<SwappableStore>>,
+        seq: Option<u64>,
+    ) -> Res<Option<u64>> {
+        let auth_method = session.auth_method();
+        let secret = session.to_stored_secret().await;
+        let ended = session.ended();
+
+        let account_lock = self
+            .side_effects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(expected_seq) = seq
+            && self.lock().sign_in_seq != expected_seq
+        {
+            session.retire();
+            return Ok(None);
+        }
+
+        let (target_slot_id, store_key, existing_idx) = {
+            let mut i = self.lock();
+            if let Some(idx) = i.slots.iter().position(|s| {
+                s.data.user() == Some(me.user_id) || s.cached_user_id == Some(me.user_id)
+            }) {
+                let sid = i.slots[idx].id.clone();
+                let skey = i.slots[idx]
+                    .store_key
+                    .clone()
+                    .unwrap_or_else(|| sid.clone());
+                (sid, skey, Some(idx))
+            } else {
+                let sid = loop {
+                    i.next_slot_seq += 1;
+                    let cand = format!("acc-{}", i.next_slot_seq);
+                    if !i
+                        .slots
+                        .iter()
+                        .any(|s| s.id == cand || s.store_key.as_deref() == Some(&cand))
+                    {
+                        break cand;
+                    }
+                };
+                (sid.clone(), sid, None)
+            }
+        };
+
+        let persisted = if let Some(store) = self.account_store.get() {
+            if let Some(sec) = &secret {
+                let meta = StoredAccountMeta {
+                    key: store_key.clone(),
+                    auth_method,
+                    user_id: Some(me.user_id),
+                    login: Some(me.login.clone()),
+                };
+                store.save_account(&meta, sec).map_err(ErrorView::other)?;
+                if let Some(ref sw) = swappable {
+                    sw.set(Arc::new(SlotTokenStore::new(
+                        store.clone(),
+                        store_key.clone(),
+                    )));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut old_session: Option<Arc<Session>> = None;
+        let (acct_gen, state) = {
+            let mut i = self.lock();
+            i.account += 1;
+            let acct_gen = i.account;
+            let client = Client::new(self.base.clone(), session.clone() as Arc<dyn Credentials>);
+
+            if let Some(idx) =
+                existing_idx.filter(|&idx| i.slots.get(idx).is_some_and(|s| s.id == target_slot_id))
+            {
+                let slot = &mut i.slots[idx];
+                old_session = slot.session.take();
+                slot.store_key = persisted.then_some(store_key);
+                slot.persisted = persisted;
+                slot.auth_method = auth_method;
+                slot.expired = false;
+                slot.cached_user_id = Some(me.user_id);
+                slot.cached_login = Some(me.login.clone());
+                slot.session = Some(session);
+                slot.client = Some(client);
+                slot.data.me = Some(me);
+                slot.account = acct_gen;
+            } else {
+                let uid = me.user_id;
+                let login = me.login.clone();
+                let data = Data {
+                    me: Some(me),
+                    ..Default::default()
+                };
+                i.slots.push(AccountSlot {
+                    id: target_slot_id,
+                    store_key: persisted.then_some(store_key),
+                    persisted,
+                    auth_method,
+                    expired: false,
+                    cached_user_id: Some(uid),
+                    cached_login: Some(login),
+                    session: Some(session),
+                    client: Some(client),
+                    data,
+                    account: acct_gen,
+                });
+            }
+
+            i.state.starting = false;
+            i.state.sign_in_code = None;
+            i.state.error = None;
+            i.state.selected_account_id = None;
+            i.state.org_id = None;
+            i.scope_account_all = false;
+            i.rebuild();
+            (acct_gen, i.state.clone())
+        };
+
+        if let Some(old) = old_session {
+            old.retire();
+        }
+        drop(account_lock);
+        (self.emit)(&state);
+        self.watch_session(ended, acct_gen);
+        Ok(Some(acct_gen))
+    }
+
+    /// Signs out of one account (`id`). When it is the last remaining account, delegates to full
+    /// sign-out (`sign_out`); otherwise removes only its credentials and exclusive SSH hosts/tokens.
+    pub async fn sign_out_account(&self, id: &str) -> Res<()> {
+        let account_lock = self
+            .side_effects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (removed, remaining_machine_ids, single) = {
+            let mut i = self.lock();
+            let Some(idx) = i.slot_index_by_id(id) else {
+                return self.settle(Err(ErrorView::other("Unknown account")));
+            };
+            if i.slots.len() <= 1 {
+                (None, HashSet::new(), true)
+            } else {
+                let removed = i.slots.remove(idx);
+                let remaining_machine_ids: HashSet<String> = i
+                    .slots
+                    .iter()
+                    .flat_map(|s| s.data.machines.iter().map(|m| m.id.clone()))
+                    .collect();
+                (Some(removed), remaining_machine_ids, false)
+            }
+        };
+        if single {
+            drop(account_lock);
+            return self.sign_out().await;
+        }
+        let removed = removed.expect("checked slots len > 1");
+        let access_token = removed
+            .session
+            .as_ref()
+            .and_then(|s| s.current_access_token());
+        let removed_ids: HashSet<String> = removed
+            .data
+            .machines
+            .iter()
+            .map(|m| m.id.clone())
+            .chain(removed.data.open_probes.keys().map(|(m, _)| m.clone()))
+            .chain(removed.data.repos.keys().cloned())
+            .collect();
+        let exclusive_ids: Vec<String> = removed_ids
+            .iter()
+            .filter(|mid| !remaining_machine_ids.contains(*mid))
+            .cloned()
+            .collect();
+
+        let mut errors: Vec<String> = Vec::new();
+        if let Some(sess) = &removed.session
+            && let Err(e) = sess.sign_out()
+        {
+            errors.push(e.to_string());
+        }
+        if let Some(store) = self.account_store.get()
+            && let Some(key) = &removed.store_key
+            && let Err(e) = store.remove(key)
+        {
+            errors.push(e);
+        }
+        if !exclusive_ids.is_empty()
+            && let Err(e) = self.ssh.remove_tokens(&exclusive_ids)
+        {
+            errors.push(e);
+        }
+        if let Some(user) = removed.data.user().or(removed.cached_user_id)
+            && let Err(e) = ssh_config::remove_account(&self.home, user, &exclusive_ids)
+        {
+            errors.push(format!("{e:#}"));
+        }
+
+        let err = errors.into_iter().next().map(ErrorView::other);
+        let state = {
+            let mut i = self.lock();
+            i.account += 1;
+            i.state.next_steps.retain(|s| {
+                !removed_ids.contains(&s.sandbox_id)
+                    || remaining_machine_ids.contains(&s.sandbox_id)
+            });
+            if i.progress_slot.as_deref() == Some(id) {
+                i.clear_progress();
+            }
+            i.rebuild();
+            i.state.error = err.clone();
+            i.state.clone()
+        };
+        drop(account_lock);
+        (self.emit)(&state);
+
+        if let Some(token) = access_token
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let base = self.base.clone();
+            rt.spawn(async move { auth::logout_with(&base, &token).await });
+        }
+
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// An account boundary: forgets all sign-in tokens, the MCP key and every SSH token,
     /// and clears the account state, the user's connected set included (it stays on disk
-    /// for that user). Then it ends the session on the server in the background, with the
-    /// token it had, and never refreshes for that. The state clears even when a store
-    /// fails; the first failure is returned and shown.
+    /// for that user). Then it ends every session on the server in the background, with the
+    /// token it had, and never refreshes for that.
     pub async fn sign_out(&self) -> Res<()> {
         match self.transition(None, Next::Nobody) {
             Some(Changed { error: Some(e), .. }) => Err(ErrorView::other(e)),
@@ -2830,10 +4353,94 @@ impl Core {
         }
     }
 
+    /// Switches the active scope shown in the sandbox list (`None, None` = All Accounts;
+    /// `Some(aid), None` = all workspaces of account `aid`; `Some(aid), Some(oid)` = specific
+    /// account + workspace).
+    pub fn select_scope(&self, account_id: Option<&str>, org_id: Option<&str>) -> Res<()> {
+        let r = self.update(|i| match (account_id, org_id) {
+            (None, None) => {
+                i.state.selected_account_id = None;
+                i.state.org_id = None;
+                i.scope_account_all = false;
+                i.rebuild();
+                Ok(())
+            }
+            (None, Some(_)) => Err(ErrorView::other("Select an account for that workspace")),
+            (Some(aid), None) => {
+                let Some(slot) = i.slots.iter().find(|s| s.id == aid) else {
+                    return Err(ErrorView::other("Unknown account"));
+                };
+                if slot.expired {
+                    return Err(ErrorView::other(
+                        "This account session has expired. Sign in again.",
+                    ));
+                }
+                i.state.selected_account_id = Some(aid.to_string());
+                i.state.org_id = None;
+                i.scope_account_all = true;
+                i.rebuild();
+                Ok(())
+            }
+            (Some(aid), Some(oid)) => {
+                let Some(slot) = i.slots.iter().find(|s| s.id == aid) else {
+                    return Err(ErrorView::other("Unknown account"));
+                };
+                if slot.expired {
+                    return Err(ErrorView::other(
+                        "This account session has expired. Sign in again.",
+                    ));
+                }
+                let has_org = slot.data.me.as_ref().map_or_else(
+                    || slot.data.orgs.iter().any(|o| o.id == oid),
+                    |me| {
+                        effective_orgs(me, &slot.data.orgs)
+                            .iter()
+                            .any(|o| o.id == oid)
+                    },
+                );
+                if !has_org {
+                    return Err(ErrorView::other("Unknown organization"));
+                }
+                i.state.selected_account_id = Some(aid.to_string());
+                i.state.org_id = Some(oid.to_string());
+                i.scope_account_all = false;
+                i.rebuild();
+                Ok(())
+            }
+        });
+        self.settle(r)
+    }
+
     pub fn switch_org(&self, org_id: &str) -> Res<()> {
         let r = self.update(|i| {
-            if i.data.orgs.iter().any(|o| o.id == org_id) {
+            if i.slots.is_empty() {
+                if i.draft.orgs.iter().any(|o| o.id == org_id) {
+                    i.state.org_id = Some(org_id.to_string());
+                    i.rebuild();
+                    return Ok(());
+                }
+                return Err(ErrorView::other("Unknown organization"));
+            }
+            let slot_has = |s: &AccountSlot| {
+                !s.expired
+                    && s.data.me.as_ref().map_or_else(
+                        || s.data.orgs.iter().any(|o| o.id == org_id),
+                        |me| {
+                            effective_orgs(me, &s.data.orgs)
+                                .iter()
+                                .any(|o| o.id == org_id)
+                        },
+                    )
+            };
+            let selected = i.state.selected_account_id.as_deref();
+            let slot_id = selected
+                .and_then(|aid| i.slots.iter().find(|s| s.id == aid && slot_has(s)))
+                .or_else(|| i.slots.iter().find(|s| slot_has(s)))
+                .map(|s| s.id.clone());
+            if let Some(sid) = slot_id {
+                i.state.selected_account_id = Some(sid);
                 i.state.org_id = Some(org_id.to_string());
+                i.scope_account_all = false;
                 i.rebuild();
                 Ok(())
             } else {
@@ -2861,16 +4468,106 @@ impl Core {
     /// The ADE for an action on sandbox `id`: the one asked for, else the sandbox's own. An
     /// error when the sandbox is marked with an ADE this build does not know.
     pub fn ade_for(&self, id: &str, asked: Option<Ade>) -> Res<Ade> {
-        asked
-            .or_else(|| self.lock().data.ade_of(id))
+        if let Some(a) = asked {
+            return Ok(a);
+        }
+        let g = self.lock();
+        if g.slots.is_empty() {
+            return g.draft.ade_of(id).ok_or_else(unknown_ade);
+        }
+        if let Ok(idx) = g.active_slot_index_for_sandbox(id)
+            && let Some(a) = g.slots[idx].data.ade_of(id)
+        {
+            return Ok(a);
+        }
+        g.slots
+            .iter()
+            .find_map(|s| s.data.ade_of(id))
             .ok_or_else(unknown_ade)
     }
 
     /// Creates a sandbox, and with an ADE sets it up and opens it, as Install does
     /// (`finish_connect`). With an ADE its error, when it is about the ADE (such as T3's proxy
     /// pairing), goes when the user switches the ADE (`ade_switched`).
+    fn resolve_create_target(
+        &self,
+        account_id: Option<&str>,
+        org_id: Option<&str>,
+    ) -> Res<(Client, u64, Option<String>)> {
+        let g = self.lock();
+        if let Some(aid) = account_id {
+            let Some(idx) = g.slot_index_by_id(aid) else {
+                return Err(ErrorView::other("Unknown account"));
+            };
+            let slot = &g.slots[idx];
+            if slot.expired {
+                return Err(ErrorView::other(
+                    "This account session has expired. Sign in again.",
+                ));
+            }
+            let client = slot.client.clone().ok_or_else(not_signed_in)?;
+            let resolved_org = if let Some(oid) = org_id {
+                let has = slot.data.me.as_ref().map_or_else(
+                    || slot.data.orgs.iter().any(|o| o.id == oid),
+                    |me| {
+                        effective_orgs(me, &slot.data.orgs)
+                            .iter()
+                            .any(|o| o.id == oid)
+                    },
+                );
+                if !has {
+                    return Err(ErrorView::other("Unknown organization"));
+                }
+                Some(oid.to_string())
+            } else if let Some((sid, oid)) = &g.target_org
+                && sid == aid
+            {
+                Some(oid.clone())
+            } else {
+                slot.data
+                    .me
+                    .as_ref()
+                    .and_then(|me| resolve_org_id(None, me, &effective_orgs(me, &slot.data.orgs)))
+            };
+            return Ok((client, slot.account, resolved_org));
+        }
+
+        if let Some(oid) = org_id {
+            let slot_has = |s: &AccountSlot| {
+                !s.expired
+                    && s.client.is_some()
+                    && s.data.me.as_ref().map_or_else(
+                        || s.data.orgs.iter().any(|o| o.id == oid),
+                        |me| effective_orgs(me, &s.data.orgs).iter().any(|o| o.id == oid),
+                    )
+            };
+            let idx = g
+                .target_org
+                .as_ref()
+                .and_then(|(sid, _)| g.slots.iter().position(|s| s.id == *sid && slot_has(s)))
+                .or_else(|| g.slots.iter().position(slot_has))
+                .or_else(|| {
+                    g.slots
+                        .iter()
+                        .position(|s| !s.expired && s.client.is_some())
+                })
+                .ok_or_else(not_signed_in)?;
+            let slot = &g.slots[idx];
+            let client = slot.client.clone().ok_or_else(not_signed_in)?;
+            return Ok((client, slot.account, Some(oid.to_string())));
+        }
+
+        drop(g);
+        self.signed_in_with(|i| {
+            i.state()
+                .org_id
+                .clone()
+                .or_else(|| i.inner.target_org.as_ref().map(|(_, o)| o.clone()))
+        })
+    }
+
     pub async fn create_sandbox(self: &Arc<Self>, a: CreateArgs) -> Res<()> {
-        let account = self.account();
+        let account = self.account_for_create(a.account_id.as_deref(), a.org_id.as_deref());
         let ade = a.ade;
         let r = self.create_sandbox_now(a).await;
         if ade.is_some() {
@@ -2880,10 +4577,11 @@ impl Core {
     }
 
     async fn create_sandbox_now(self: &Arc<Self>, a: CreateArgs) -> Res<()> {
-        let (client, account, org_id) = match self.signed_in_with(|i| i.state.org_id.clone()) {
-            Ok(v) => v,
-            Err(e) => return self.settle(Err(e)),
-        };
+        let (client, account, org_id) =
+            match self.resolve_create_target(a.account_id.as_deref(), a.org_id.as_deref()) {
+                Ok(v) => v,
+                Err(e) => return self.settle(Err(e)),
+            };
         let version = match a.ade {
             Some(ade) => match self.desktop_version(ade).await {
                 Ok(v) => Some(v),
@@ -2949,7 +4647,7 @@ impl Core {
     /// Its error, when it is about the ADE, goes when the user switches the ADE
     /// (`ade_switched`).
     pub async fn connect_sandbox(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
-        let account = self.account();
+        let account = self.account_for_sandbox(id);
         let r = self.connect_sandbox_now(id, ade).await;
         let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
@@ -2957,7 +4655,7 @@ impl Core {
     }
 
     async fn connect_sandbox_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
-        let (client, account) = match self.signed_in() {
+        let (client, account) = match self.signed_in_for_sandbox(id) {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
         };
@@ -2998,7 +4696,7 @@ impl Core {
     /// Its error, when it is about the ADE, goes when the user switches the ADE
     /// (`ade_switched`).
     pub async fn open_in_ade(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
-        let account = self.account();
+        let account = self.account_for_sandbox(id);
         let number = self.hold_for_open(account);
         let r = self.open_in_ade_now(id, asked).await;
         if r.is_err() {
@@ -3020,8 +4718,8 @@ impl Core {
         loop {
             let Some((deleted, deleting)) = self.read_in(account, |i| {
                 (
-                    i.data.deleted.contains(id),
-                    i.data.deleting.contains_key(id),
+                    i.data().deleted.contains(id),
+                    i.data().deleting.contains_key(id),
                 )
             }) else {
                 return false;
@@ -3038,7 +4736,7 @@ impl Core {
     /// The result a command of sandbox `id` gives the UI, which shows its error: Ok in place
     /// of an error once this app deleted the sandbox. The flow showed none (`deleted_here`).
     fn unless_deleted(&self, account: u64, id: Option<&str>, r: Res<()>) -> Res<()> {
-        let deleted = |id: &str| self.read_in(account, |i| i.data.deleted.contains(id));
+        let deleted = |id: &str| self.read_in(account, |i| i.data().deleted.contains(id));
         match (r, id) {
             (Err(_), Some(id)) if deleted(id) == Some(true) => Ok(()),
             (r, _) => r,
@@ -3052,26 +4750,24 @@ impl Core {
         if let Err(e) = r
             && about_ade(e)
         {
-            self.update_in(account, |i| i.data.ade_error = Some(e.clone()));
+            self.update_in(account, |i| i.data_mut().ade_error = Some(e.clone()));
         }
     }
 
     /// The user switched the ADE the sandboxes open in: the error line and a failed setup's
-    /// line are about the ADE they left, so they go:
-    /// - the error an ADE's action left on the error line (`Data::ade_error`), while the line
-    ///   still shows it;
-    /// - a progress of an ADE that ended in an error about the ADE: a failed Install or
-    ///   Reconnect, or a create that failed once its sandbox existed (`fail_progress` keeps no
-    ///   other). Its Retry would set up the ADE the user left.
-    ///
-    /// Errors about the account, the plan, the sandbox's power or the connection stay. Next
-    /// steps stay too: each waits for its Done.
+    /// line are about the ADE they left, so they go.
     pub fn ade_switched(&self) {
         self.update(|i| {
-            if let Some(e) = i.data.ade_error.take()
-                && i.state.error.as_ref() == Some(&e)
-            {
-                i.state.error = None;
+            let mut clear_err = |e: Option<ErrorView>| {
+                if let Some(e) = e
+                    && i.state.error.as_ref() == Some(&e)
+                {
+                    i.state.error = None;
+                }
+            };
+            clear_err(i.draft.ade_error.take());
+            for slot in &mut i.slots {
+                clear_err(slot.data.ade_error.take());
             }
             let ade_failed = i
                 .state
@@ -3089,7 +4785,7 @@ impl Core {
     fn hold_for_open(&self, account: u64) -> u64 {
         let number = self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.update_in(account, |i| {
-            i.data.open_holds.insert(number);
+            i.data_mut().open_holds.insert(number);
         });
         number
     }
@@ -3097,27 +4793,22 @@ impl Core {
     /// Ends the hold of the Open `number` of `account` only: it failed and opened nothing.
     fn release_open(&self, account: u64, number: u64) {
         self.update_in(account, |i| {
-            i.data.open_holds.remove(&number);
+            i.data_mut().open_holds.remove(&number);
         });
     }
 
-    /// Open in the ADE's app. A pairing ADE (T3) on a sandbox connected from here and marked
-    /// with it: wake it, sync the ADE, then open a new pairing link (no setup, no mark change),
-    /// so the app gets the sandbox back even when it lost it. No link when the sync left a setup
-    /// that would refuse the pairing (`sync_before_pairing`). A link ADE (cmux) on a sandbox
-    /// marked with it: wake it, since its SSH link does not wake a paused one, then open its
-    /// link with an SSH token. An SSH host ADE (Orca, Paseo) on a sandbox marked with it: wake
-    /// it, write its host and start the app.
-    /// A host ADE (Paradev) on a sandbox marked with it: wake it (the app does not), then open
-    /// its link. A terminal ADE (Herdr, Amp) on a sandbox marked with it: `open_terminal`. Anything
-    /// else goes through the connect flow.
+    /// Open in the ADE's app.
     async fn open_in_ade_now(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
-        let snapshot = self.signed_in_with(|i| {
+        let snapshot = self.signed_in_for_sandbox_with(id, |i| {
             // None: the sandbox is marked only with ADEs this build does not know.
-            let ade = asked.or_else(|| i.data.ade_of(id));
-            let connected = i.state.sandboxes.iter().any(|s| s.id == id && s.connected);
+            let ade = asked.or_else(|| i.data().ade_of(id));
+            let connected = i
+                .state()
+                .sandboxes
+                .iter()
+                .any(|s| s.id == id && s.connected);
             let ready = ade.is_some_and(|a| {
-                i.data.ades_of(id).contains(&a)
+                i.data().ades_of(id).contains(&a)
                     && match a.open() {
                         Open::Pair(_) => connected,
                         Open::Link(_) => true,
@@ -3204,14 +4895,14 @@ impl Core {
         let key = (id.to_string(), ade);
         let client = self
             .read_in(account, |i| {
-                let current = i.data.open_probes.get(&key) == Some(&hash);
+                let current = i.data().open_probes.get(&key) == Some(&hash);
                 let setting_up = i
-                    .state
+                    .state()
                     .progress
                     .as_ref()
                     .is_some_and(|p| p.machine_id.as_deref() == Some(id) && p.error.is_none());
                 (!current && !setting_up)
-                    .then(|| i.client.clone())
+                    .then(|| i.client().cloned())
                     .flatten()
             })
             .flatten();
@@ -3233,7 +4924,7 @@ impl Core {
             let failed = match client.exec(&key.0, &req).await {
                 Ok(r) if r.exit_code == 0 && !r.timed_out => {
                     core.update_in(account, |i| {
-                        i.data.open_probes.insert(key.clone(), hash);
+                        i.data_mut().open_probes.insert(key.clone(), hash);
                     });
                     None
                 }
@@ -3280,7 +4971,7 @@ impl Core {
         if !ade.agents_in_terminal() {
             return;
         }
-        let Some(client) = self.read_in(account, |i| i.client.clone()).flatten() else {
+        let Some(client) = self.read_in(account, |i| i.client().cloned()).flatten() else {
             return;
         };
         let mut onboarded = self
@@ -3374,12 +5065,12 @@ impl Core {
         let (client, title) = self
             .read_in(account, |i| {
                 let title = i
-                    .data
+                    .data()
                     .machines
                     .iter()
                     .find(|m| m.id == id)
                     .map_or_else(|| id.to_string(), |m| m.name.clone());
-                i.client.clone().map(|c| (c, title))
+                i.client().cloned().map(|c| (c, title))
             })
             .flatten()
             .ok_or_else(account_changed)?;
@@ -3408,7 +5099,7 @@ impl Core {
             Open::SshHost(h) => {
                 // Written only while the account is current, so a sign-out leaves no token. The
                 // host names the account, so other accounts' passes leave it alone.
-                let user = self.read_in(account, |i| i.data.user()).flatten();
+                let user = self.read_in(account, |i| i.data().user()).flatten();
                 let alias = guarded(&self.gate(account), || {
                     ssh_config::write_host(&self.home, id, &title, &t, user)
                 })
@@ -3424,7 +5115,7 @@ impl Core {
                 }
                 let done = self
                     .read_in(account, |i| {
-                        i.data.steps_done.contains(&(id.to_string(), ade))
+                        i.data().steps_done.contains(&(id.to_string(), ade))
                     })
                     .ok_or_else(account_changed)?;
                 // The step shows before the app takes the focus, so a step that holds the
@@ -3631,7 +5322,7 @@ impl Core {
                 .await;
         }
         let client = self
-            .read_in(account, |i| i.client.clone())
+            .read_in(account, |i| i.client().cloned())
             .flatten()
             .ok_or_else(account_changed)?;
         let t = self.ade_token(ade, &client, id, account).await?;
@@ -3714,7 +5405,7 @@ impl Core {
     ) -> Res<()> {
         let done = self
             .read_in(account, |i| {
-                i.data.steps_done.contains(&(id.to_string(), ade))
+                i.data().steps_done.contains(&(id.to_string(), ade))
             })
             .ok_or_else(account_changed)?;
         if !connect && done {
@@ -3827,7 +5518,7 @@ impl Core {
     /// the only way to the session: Open shows the repo step instead. The step stays. It holds
     /// the popover as an Open does (`open_in_ade`), and one that fails holds nothing.
     pub async fn open_session(self: &Arc<Self>, id: &str) -> Res<()> {
-        let account = self.account();
+        let account = self.account_for_sandbox(id);
         let number = self.hold_for_open(account);
         let r = self.open_session_now(id).await;
         if r.is_err() {
@@ -3847,7 +5538,7 @@ impl Core {
     async fn open_session_now(self: &Arc<Self>, id: &str) -> Res<()> {
         let ade = Ade::Paradev;
         let (client, account, marked) =
-            self.signed_in_with(|i| i.data.ades_of(id).contains(&ade))?;
+            self.signed_in_for_sandbox_with(id, |i| i.data().ades_of(id).contains(&ade))?;
         if !marked {
             return Err(ErrorView::other(format!(
                 "{} is not set up on this sandbox, so no session opened.",
@@ -3878,7 +5569,7 @@ impl Core {
                 HostSession::NoGitIdentity => {
                     let name = self.sandbox_name(account, id).await?;
                     let github = self
-                        .read_in(account, |i| i.data.github.get(id).cloned())
+                        .read_in(account, |i| i.data().github.get(id).cloned())
                         .ok_or_else(account_changed)?;
                     // Only what the repo step shows now: it offers Sign in to GitHub unless gh
                     // is signed in or missing there.
@@ -3916,7 +5607,7 @@ impl Core {
     fn check_github_for_step(self: &Arc<Self>, id: &str, account: u64, connect: bool) {
         let signed_in = self
             .read_in(account, |i| {
-                matches!(i.data.github.get(id), Some(Github::SignedIn { .. }))
+                matches!(i.data().github.get(id), Some(Github::SignedIn { .. }))
             })
             .unwrap_or(true);
         if !connect && !signed_in {
@@ -3930,12 +5621,12 @@ impl Core {
         let (listed, client) = self
             .read_in(account, |i| {
                 let name = i
-                    .data
+                    .data()
                     .machines
                     .iter()
                     .find(|m| m.id == id)
                     .map(|m| m.name.clone());
-                (name, i.client.clone())
+                (name, i.client().cloned())
             })
             .ok_or_else(account_changed)?;
         Ok(match (listed, client) {
@@ -4090,12 +5781,12 @@ impl Core {
         let (client, listed) = self
             .read_in(account, |i| {
                 let listed = i
-                    .data
+                    .data()
                     .machines
                     .iter()
                     .find(|m| m.id == id)
                     .map_or_else(|| id.to_string(), |m| m.name.clone());
-                i.client.clone().map(|c| (c, listed))
+                i.client().cloned().map(|c| (c, listed))
             })
             .flatten()
             .ok_or_else(account_changed)?;
@@ -4117,7 +5808,7 @@ impl Core {
         self.note_ordinary(kind, &t);
         // Written only while the account is current, so a sign-out leaves no token. The host
         // names the account, so other accounts' passes leave it alone.
-        let user = self.read_in(account, |i| i.data.user()).flatten();
+        let user = self.read_in(account, |i| i.data().user()).flatten();
         let alias = guarded(&self.gate(account), || {
             ssh_config::write_host(&self.home, id, &title, &t, user)
         })
@@ -4151,7 +5842,7 @@ impl Core {
                 ));
                 let done = self
                     .read_in(account, |i| {
-                        i.data.steps_done.contains(&(id.to_string(), ade))
+                        i.data().steps_done.contains(&(id.to_string(), ade))
                     })
                     .ok_or_else(account_changed)?;
                 let shown = connect || !done;
@@ -4208,7 +5899,7 @@ impl Core {
     /// ADE. Like any Open, it holds the popover, and one that fails holds nothing
     /// (`open_in_ade`).
     pub async fn open_ade_in_terminal(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
-        let account = self.account();
+        let account = self.account_for_sandbox(id);
         let number = self.hold_for_open(account);
         let r = self.open_ade_in_terminal_now(id, asked).await;
         if r.is_err() {
@@ -4220,9 +5911,9 @@ impl Core {
     }
 
     async fn open_ade_in_terminal_now(self: &Arc<Self>, id: &str, asked: Option<Ade>) -> Res<()> {
-        let snapshot = self.signed_in_with(|i| {
-            let ade = asked.or_else(|| i.data.ade_of(id));
-            (ade, ade.is_some_and(|a| i.data.ades_of(id).contains(&a)))
+        let snapshot = self.signed_in_for_sandbox_with(id, |i| {
+            let ade = asked.or_else(|| i.data().ade_of(id));
+            (ade, ade.is_some_and(|a| i.data().ades_of(id).contains(&a)))
         });
         let (account, ade, has) = match snapshot {
             Ok((_, account, (ade, has))) => (account, ade, has),
@@ -4271,7 +5962,7 @@ impl Core {
         };
         self.check_app_first(ade).await?;
         let client = self
-            .read_in(account, |i| i.client.clone())
+            .read_in(account, |i| i.client().cloned())
             .flatten()
             .ok_or_else(account_changed)?;
         sandbox::ensure_running(&client, id)
@@ -4288,7 +5979,7 @@ impl Core {
     /// Makes a new pairing link for a connected sandbox and opens it. Like Open, it makes none
     /// when the sandbox's old setup would refuse the pairing and could not be brought up to date.
     pub async fn pair_again(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
-        let account = self.account();
+        let account = self.account_for_sandbox(id);
         let r = self.pair_again_now(id, ade).await;
         let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
@@ -4296,7 +5987,7 @@ impl Core {
     }
 
     async fn pair_again_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         let linked = std::sync::atomic::AtomicBool::new(false);
         let r = async {
             let ade = self.ade_for(id, ade)?;
@@ -4347,16 +6038,16 @@ impl Core {
             return false;
         };
         self.update_in(account, |i| {
-            if !i.data.connected.contains(id) {
+            if !i.data().connected.contains(id) {
                 return false;
             }
             let name = i
-                .state
+                .state()
                 .sandboxes
                 .iter()
                 .find(|s| s.id == id)
                 .map_or_else(|| id.to_string(), |s| s.name.clone());
-            i.state.t3_switch = Some(T3SwitchView {
+            i.state_mut().t3_switch = Some(T3SwitchView {
                 id: id.to_string(),
                 name,
                 old_address: guide.old_address,
@@ -4369,7 +6060,7 @@ impl Core {
     /// Copies a new pairing URL of sandbox `id`'s T3 proxy, which T3 Code's Add route takes.
     /// Like Paradev's address, it is cleared from the clipboard a minute later.
     pub async fn copy_t3_switch_url(self: &Arc<Self>, id: &str) -> Res<()> {
-        let (_, account) = self.signed_in()?;
+        let (_, account) = self.signed_in_for_sandbox(id)?;
         let hub = self
             .t3_proxy
             .get()
@@ -4420,40 +6111,30 @@ impl Core {
         let hold = self
             .update_in(account, |i| {
                 let key = (step.sandbox_id.clone(), step.ade);
-                i.data.steps_done.remove(&key);
-                let old = i.state.next_steps.iter().find(|s| s.is(&key.0, key.1));
-                // What the app said of the host stays until a new watch says otherwise, so the
-                // ticks do not blink off on every Open.
+                i.data_mut().steps_done.remove(&key);
+                let old = i.state().next_steps.iter().find(|s| s.is(&key.0, key.1));
                 let seen = old.and_then(|s| s.seen);
-                // The repo the user chose comes back with the repo step: its clone may run, and
-                // a step whose repo is ready stays so until Done. A failure is not shown again.
                 let repo = i
-                    .data
+                    .data()
                     .repos
                     .get(&key.0)
                     .filter(|r| {
                         step.kind == Some(StepKind::AddRepo) && r.status != RepoStatus::Failed
                     })
                     .cloned();
-                // It came in the ADE the switcher picks now, so it shows there, also when the
-                // user opened or installed another ADE than the pick (from the details or the
-                // tray menu).
-                let came_in = i.picked;
-                i.state.next_steps.retain(|s| !s.is(&key.0, key.1));
-                i.state.next_steps.push(NextStepView {
+                let came_in = i.inner.picked;
+                i.state_mut().next_steps.retain(|s| !s.is(&key.0, key.1));
+                i.state_mut().next_steps.push(NextStepView {
                     seen,
                     repo,
                     came_in,
                     ..step
                 });
-                // As for a step that came before the user went to another screen or workspace:
-                // only one the screen shows holds the popover. A plain Open's step holds nothing
-                // itself, and ends an earlier step's hold: the Open holds the popover instead.
                 let hold = connect && i.shows_step(&key.0, key.1) && i.in_view(&key.0);
                 if hold {
-                    i.data.steps_holding.insert(key);
+                    i.data_mut().steps_holding.insert(key);
                 } else {
-                    i.data.steps_holding.remove(&key);
+                    i.data_mut().steps_holding.remove(&key);
                 }
                 hold
             })
@@ -4468,16 +6149,12 @@ impl Core {
     /// the step is done (Paradev's host runs), or its app did not start.
     fn drop_next_step(&self, account: u64, id: &str, ade: Ade) {
         self.update_in(account, |i| {
-            i.state.next_steps.retain(|s| !s.is(id, ade));
-            i.data.steps_holding.remove(&(id.to_string(), ade));
+            i.state_mut().next_steps.retain(|s| !s.is(id, ade));
+            i.data_mut().steps_holding.remove(&(id.to_string(), ade));
         });
     }
 
-    /// Done on the next step in `ade` on sandbox `id`. An Open of that sandbox in that ADE
-    /// shows the step no more while the app runs; an Install or Reconnect shows it again. A
-    /// repo step showed the GitHub sign-in in place of its own block, so its Done also ends
-    /// the block that says GitHub signed in there (`github_done`): it does not show after it.
-    /// False when the sandbox had no such step. The app saves it with `done_next_step`.
+    /// Done on the next step in `ade` on sandbox `id`.
     pub fn dismiss_next_step(&self, id: &str, ade: Ade) -> bool {
         self.update(|i| {
             let Some(kind) = i
@@ -4489,27 +6166,40 @@ impl Core {
             else {
                 return false;
             };
+            let key = (id.to_string(), ade);
             i.state.next_steps.retain(|s| !s.is(id, ade));
-            i.data.steps_holding.remove(&(id.to_string(), ade));
-            i.data.steps_done.insert((id.to_string(), ade));
-            i.data.repos.remove(id);
-            if kind == Some(StepKind::AddRepo)
-                && let Some(Github::SignedIn { just, .. }) = i.data.github.get_mut(id)
-            {
-                *just = None;
-                i.github_views();
+            let update_data = |d: &mut Data, insert_done: bool| {
+                d.steps_holding.remove(&key);
+                if insert_done {
+                    d.steps_done.insert(key.clone());
+                }
+                d.repos.remove(id);
+                if kind == Some(StepKind::AddRepo)
+                    && let Some(Github::SignedIn { just, .. }) = d.github.get_mut(id)
+                {
+                    *just = None;
+                }
+            };
+            if i.slots.is_empty() {
+                update_data(&mut i.draft, true);
+            } else {
+                let target_idx = i.active_slot_index_for_sandbox(id).ok();
+                for (idx, slot) in i.slots.iter_mut().enumerate() {
+                    let is_owner = target_idx == Some(idx)
+                        || slot.data.machines.iter().any(|m| m.id == id)
+                        || slot.data.repos.contains_key(id)
+                        || slot.data.steps_holding.contains(&key);
+                    update_data(&mut slot.data, is_owner);
+                }
             }
+            i.github_views();
             true
         })
     }
 
-    /// Done on the next step in `ade` on sandbox `id` (`dismiss_next_step`). An SSH host ADE's
-    /// app (Orca, Paseo) keeps the host the user connected or added there, and reaches it by
-    /// itself after the sandbox slept. So the settings keep its Done for this user, and an Open
-    /// after a restart shows the step no more (`save_step_done`). Without a known user, or the
-    /// settings, it lasts until the app quits.
+    /// Done on the next step in `ade` on sandbox `id` (`dismiss_next_step`).
     pub async fn done_next_step(self: &Arc<Self>, id: &str, ade: Ade) -> Res<()> {
-        let account = self.account();
+        let account = self.account_for_step(id, ade);
         if !self.dismiss_next_step(id, ade) {
             return Ok(());
         }
@@ -4537,7 +6227,7 @@ impl Core {
         let _turn = self.steps_saving.lock().await;
         let key = (id.to_string(), ade);
         let Some((Some(user), done)) = self.read_in(account, |i| {
-            (i.data.user(), i.data.steps_done.contains(&key))
+            (i.data().user(), i.data().steps_done.contains(&key))
         }) else {
             return Ok(());
         };
@@ -4572,7 +6262,7 @@ impl Core {
             return;
         };
         let account = listed.account;
-        let Some(Some(user)) = self.read_in(account, |i| i.data.user()) else {
+        let Some(Some(user)) = self.read_in(account, |i| i.data().user()) else {
             return;
         };
         let (core, ids) = (self.clone(), listed.ids.clone());
@@ -4586,10 +6276,12 @@ impl Core {
             Err(e) => return self.log(format!("Next steps done: {e}")),
         };
         self.update_in(account, |i| {
-            i.data.steps_done.retain(|(id, _)| listed.ids.contains(id));
-            if !i.data.steps_done_loaded {
-                i.data.steps_done.extend(saved);
-                i.data.steps_done_loaded = true;
+            i.data_mut()
+                .steps_done
+                .retain(|(id, _)| listed.ids.contains(id));
+            if !i.data().steps_done_loaded {
+                i.data_mut().steps_done.extend(saved);
+                i.data_mut().steps_done_loaded = true;
             }
         });
     }
@@ -4618,7 +6310,7 @@ impl Core {
             .watches
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let started = self.update_in(account, |i| {
-            i.data.step_watches.insert(key.clone(), number);
+            i.data_mut().step_watches.insert(key.clone(), number);
         });
         if started.is_none() {
             return;
@@ -4670,8 +6362,8 @@ impl Core {
                 tokio::time::sleep(core.watch_every).await;
             }
             core.update_in(account, |i| {
-                if i.data.step_watches.get(&key) == Some(&number) {
-                    i.data.step_watches.remove(&key);
+                if i.data().step_watches.get(&key) == Some(&number) {
+                    i.data_mut().step_watches.remove(&key);
                 }
             });
         });
@@ -4723,11 +6415,11 @@ impl Core {
                     let made = if created { ", made just now" } else { "" };
                     core.log(format!("{what}: showed the session of sandbox {id}{made}"));
                     let done = core.update_in(account, |i| {
-                        let had = i.state.next_steps.iter().any(|s| s.is(&id, ade));
+                        let had = i.state().next_steps.iter().any(|s| s.is(&id, ade));
                         if had {
-                            i.state.next_steps.retain(|s| !s.is(&id, ade));
-                            i.data.steps_holding.remove(&key);
-                            i.data.steps_done.insert(key.clone());
+                            i.state_mut().next_steps.retain(|s| !s.is(&id, ade));
+                            i.data_mut().steps_holding.remove(&key);
+                            i.data_mut().steps_done.insert(key.clone());
                         }
                         had
                     });
@@ -4742,7 +6434,7 @@ impl Core {
                         "{what}: takes no requests, so it did not show the session of sandbox {id}"
                     ));
                     core.update_in(account, |i| {
-                        let step = i.state.next_steps.iter_mut().find(|s| s.is(&id, ade));
+                        let step = i.state_mut().next_steps.iter_mut().find(|s| s.is(&id, ade));
                         if let Some(s) = step {
                             s.kind = Some(StepKind::AllowControl);
                         }
@@ -4760,9 +6452,9 @@ impl Core {
                     // one of an Install or a Reconnect does, keeps the hold: Rex's form takes
                     // the focus now. A plain Open's step gets none, as the Open holds it.
                     let now = core.read_in(account, |i| {
-                        let listed = i.data.machines.iter().any(|m| m.id == id)
-                            && !i.data.deleted.contains(&id);
-                        (listed, i.data.steps_holding.contains(&key))
+                        let listed = i.data().machines.iter().any(|m| m.id == id)
+                            && !i.data().deleted.contains(&id);
+                        (listed, i.data().steps_holding.contains(&key))
                     });
                     // Any saved Done goes, as the step shows again.
                     if let Some((true, held)) = now
@@ -4789,8 +6481,8 @@ impl Core {
     /// The host alias of the next step `key` while the watch `number` still follows it.
     fn watched_alias(&self, account: u64, key: &(String, Ade), number: u64) -> Option<String> {
         self.read_in(account, |i| {
-            let current = i.data.step_watches.get(key) == Some(&number);
-            let step = i.state.next_steps.iter().find(|s| s.is(&key.0, key.1));
+            let current = i.data().step_watches.get(key) == Some(&number);
+            let step = i.state().next_steps.iter().find(|s| s.is(&key.0, key.1));
             step.filter(|_| current).and_then(|s| s.alias.clone())
         })
         .flatten()
@@ -4809,7 +6501,13 @@ impl Core {
     fn set_seen(&self, account: u64, key: &(String, Ade), number: u64, seen: Option<HostSeen>) {
         let changed = {
             let mut i = self.lock();
-            let current = i.account == account && i.data.step_watches.get(key) == Some(&number);
+            let slot_watch = i
+                .slot_index_for_account(account)
+                .map_or(&i.draft, |idx| &i.slots[idx].data)
+                .step_watches
+                .get(key)
+                .copied();
+            let current = i.accepts(account) && slot_watch == Some(number);
             let step = i.state.next_steps.iter_mut().find(|s| s.is(&key.0, key.1));
             match step.filter(|s| current && s.seen != seen) {
                 Some(s) => {
@@ -4843,21 +6541,28 @@ impl Core {
             i.state.next_steps.iter().any(|s| s.is(id, *ade))
                 && i.state.sandboxes.iter().any(|m| &m.id == id)
         };
-        !i.data.open_holds.is_empty()
-            || i.data.steps_holding.iter().any(shows)
-            || i.data
-                .github_holding
-                .iter()
-                .any(|id| i.offers_github(id) || i.signs_in_github(id))
+        let held_in = |d: &Data| {
+            !d.open_holds.is_empty()
+                || d.steps_holding.iter().any(shows)
+                || d.github_holding
+                    .iter()
+                    .any(|id| i.offers_github(id) || i.signs_in_github(id))
+        };
+        held_in(&i.draft) || i.slots.iter().any(|s| !s.expired && held_in(&s.data))
     }
 
     /// The user hid the popover, or clicked the menu bar icon: from now on it hides again when
     /// it loses focus. The steps and GitHub offers stay on their sandboxes.
     pub fn release_popover(&self) {
         let mut i = self.lock();
-        i.data.steps_holding.clear();
-        i.data.github_holding.clear();
-        i.data.open_holds.clear();
+        i.draft.steps_holding.clear();
+        i.draft.github_holding.clear();
+        i.draft.open_holds.clear();
+        for slot in &mut i.slots {
+            slot.data.steps_holding.clear();
+            slot.data.github_holding.clear();
+            slot.data.open_holds.clear();
+        }
     }
 
     /// The popover's screen changed and shows `shown` of the next steps and GitHub offers: one
@@ -4865,7 +6570,10 @@ impl Core {
     /// it shows.
     pub fn set_screen(&self, shown: StepsShown) {
         let mut i = self.lock();
-        i.data.github_holding.retain(|id| shown.show(id));
+        i.draft.github_holding.retain(|id| shown.show(id));
+        for slot in &mut i.slots {
+            slot.data.github_holding.retain(|id| shown.show(id));
+        }
         i.steps_shown = shown;
         i.release_hidden_steps();
     }
@@ -4895,9 +6603,9 @@ impl Core {
     /// Nothing changes, in memory or on disk, once the account changed since `account`.
     async fn remember(self: &Arc<Self>, id: &str, account: u64) {
         let user = self.update_in(account, |i| {
-            i.data.connected.insert(id.to_string());
+            i.data_mut().connected.insert(id.to_string());
             i.rebuild();
-            i.data.user()
+            i.data().user()
         });
         let Some(Some(user)) = user else { return };
         let (store, core, id) = (self.connected.clone(), self.clone(), id.to_string());
@@ -4910,9 +6618,9 @@ impl Core {
     /// Nothing changes, in memory or on disk, once the account changed since `account`.
     async fn forget(self: &Arc<Self>, id: &str, account: u64) {
         let user = self.update_in(account, |i| {
-            i.data.connected.remove(id);
+            i.data_mut().connected.remove(id);
             i.rebuild();
-            i.data.user()
+            i.data().user()
         });
         let Some(Some(user)) = user else { return };
         let (store, core, id) = (self.connected.clone(), self.clone(), id.to_string());
@@ -4929,7 +6637,7 @@ impl Core {
             Err(e) => e.to_string(),
         };
         self.update_in(account, |i| {
-            i.state.error = Some(ErrorView::other(format!(
+            i.state_mut().error = Some(ErrorView::other(format!(
                 "Could not save the sandboxes connected from this computer: {err}"
             )));
         });
@@ -4944,8 +6652,9 @@ impl Core {
         account: u64,
     ) {
         self.update_in(account, |i| {
-            i.state.error = None;
-            i.state.progress = Some(ProgressView {
+            i.inner.progress_slot = i.slot_id().map(str::to_string);
+            i.state_mut().error = None;
+            i.state_mut().progress = Some(ProgressView {
                 kind: kind.to_string(),
                 step: step.to_string(),
                 machine_id,
@@ -4959,8 +6668,9 @@ impl Core {
     fn progress_cb(&self, account: u64) -> impl Fn(Step) + '_ {
         move |step| {
             self.update_in(account, |i| {
-                if let Some(p) = &i.state.progress {
-                    i.state.progress = Some(progress_after(p, &step));
+                if let Some(p) = &i.state().progress {
+                    let next = progress_after(p, &step);
+                    i.state_mut().progress = Some(next);
                 }
             });
         }
@@ -4971,16 +6681,14 @@ impl Core {
         self.update(Inner::clear_progress);
     }
 
-    /// Shows the result of a create with no ADE. A failure ends the progress: its Retry would
-    /// set an ADE up. `id`: the new sandbox, once the create was accepted. When this app
-    /// deleted it meanwhile, its error shows nowhere (`deleted_here`).
+    /// Shows the result of a create with no ADE.
     async fn finish_create(
         self: &Arc<Self>,
         r: Result<String, SandboxError>,
         id: Option<&str>,
         account: u64,
     ) -> Res<()> {
-        if self.account() != account {
+        if !self.has_account(account) {
             return Ok(());
         }
         let made = r.as_ref().ok().cloned();
@@ -4988,12 +6696,11 @@ impl Core {
         if let (Err(_), Some(id)) = (&r, id)
             && self.deleted_here(account, id).await
         {
-            // The delete ended the progress and refreshed the list.
             return r;
         }
-        self.update_in(account, Inner::clear_progress);
+        self.update_in(account, |i| i.clear_progress());
         let out = self.settle_in(account, r);
-        if self.account() == account {
+        if self.has_account(account) {
             self.refresh_and_sync(false).await;
             if let Some(id) = made {
                 self.check_github_after_flow(&id, account);
@@ -5002,14 +6709,7 @@ impl Core {
         out
     }
 
-    /// Shows the result of a create or connect that began under `account`, and opens the
-    /// ADE: the pairing link, a link ADE's link, or a host ADE's link or host setup. Every
-    /// write checks the account as part of the write, so a change at any point drops the rest.
-    /// `in_app`: a terminal ADE opens in its own app, as `terminal_app_first` decided before the
-    /// flow touched the sandbox; else in the terminal. `id`: the sandbox, once known (a create
-    /// knows it once accepted). When this app deleted it meanwhile, the flow's error shows
-    /// nowhere and nothing follows (`deleted_here`), such as a setup whose connection the
-    /// delete cut.
+    /// Shows the result of a create or connect that began under `account`, and opens the ADE.
     async fn finish_connect(
         self: &Arc<Self>,
         ade: Ade,
@@ -5019,30 +6719,25 @@ impl Core {
         account: u64,
         in_app: bool,
     ) -> Res<()> {
-        if self.account() != account {
-            // Signed out or switched account while this ran: drop the result.
+        if !self.has_account(account) {
             return Ok(());
         }
         self.step("finish");
         let made = r.as_ref().ok().map(|c| c.machine_id.clone());
         let out = match r {
             Ok(c) => {
-                // A host ADE's app may add the host next (`open_host`), which takes minutes:
-                // the progress stays until then.
                 let adds = c.link.is_none() && matches!(ade.open(), Open::Host(_));
-                // A sandbox that kept a newer version is not moved to the desktop's: the
-                // desktop is behind. One that kept an older version because the ADE was busy
-                // offers the update.
                 self.update_in(account, |i| {
                     if !adds {
-                        i.state.progress = None;
+                        i.state_mut().progress = None;
+                        i.inner.progress_slot = None;
                     }
                     if let Some(v) = &c.version {
-                        i.data.set_version(&c.machine_id, v);
+                        i.data_mut().set_version(&c.machine_id, v);
                         if c.update_pending {
-                            i.data.update_pending.insert(c.machine_id.clone());
+                            i.data_mut().update_pending.insert(c.machine_id.clone());
                         } else if v != version {
-                            i.data.desktop_behind.insert(c.machine_id.clone());
+                            i.data_mut().desktop_behind.insert(c.machine_id.clone());
                         }
                     }
                     i.rebuild();
@@ -5066,19 +6761,16 @@ impl Core {
                     }
                     Some(link) => {
                         match self.t3_proxy_for(ade, &c.machine_id, Some(version)).await {
-                            // T3 Code pairs with the sandbox's local proxy instead.
-                            Some(hub) => match self.current_client() {
+                            Some(hub) => match self.client_for_account(account) {
                                 Some(client) => {
                                     let paired_before = self
                                         .read_in(account, |i| {
-                                            i.data.connected.contains(&c.machine_id)
+                                            i.data().connected.contains(&c.machine_id)
                                         })
                                         .unwrap_or(true);
                                     let link = self
                                         .proxy_pair_link(&hub, &client, &c.machine_id, account)
                                         .await;
-                                    // T3 Code gets only the proxy's address from here, so it
-                                    // has no published port to switch from.
                                     if !paired_before {
                                         hub.finish_switch_guide(&c.machine_id).await;
                                     }
@@ -5095,30 +6787,25 @@ impl Core {
                     None => self.open_link(ade, &c.machine_id, account, true).await,
                 };
                 if opened.is_err() && self.deleted_here(account, &c.machine_id).await {
-                    // The delete ended the progress and refreshed the list.
                     return opened;
                 }
                 if adds {
-                    self.update_in(account, |i| i.state.progress = None);
+                    self.update_in(account, |i| {
+                        i.state_mut().progress = None;
+                        i.inner.progress_slot = None;
+                    });
                 }
                 let out = self.settle_in(account, opened);
                 if out.is_ok() {
                     self.finish_claude_onboarding(ade, &c.machine_id, account);
                 }
-                // The connected set says a pairing ADE (T3) was paired from here. A link ADE
-                // (cmux) pairs nothing, so it must not add the sandbox: T3 would then count
-                // as paired here when another computer set it up.
                 if matches!(ade.open(), Open::Pair(_)) {
-                    // After `settle_in`, which clears the error: a failed save stays visible.
                     self.remember(&c.machine_id, account).await;
                 }
-                // An SSH host ADE's step showed again, so its saved Done goes too. After
-                // `settle_in` as well: a failed save stays visible, unless the flow failed,
-                // whose error stays the one shown.
                 if let Err(e) = self.save_step_done(account, &c.machine_id, ade).await {
                     self.log(e.message.clone());
                     if out.is_ok() {
-                        self.update_in(account, |i| i.state.error = Some(e));
+                        self.update_in(account, |i| i.state_mut().error = Some(e));
                     }
                 }
                 out
@@ -5128,16 +6815,16 @@ impl Core {
                 if let Some(id) = id
                     && self.deleted_here(account, id).await
                 {
-                    // The delete ended the progress and refreshed the list.
                     return Err(view);
                 }
                 self.update_in(account, |i| {
-                    i.state.progress = fail_progress(i.state.progress.as_ref(), &view);
+                    let next = fail_progress(i.state().progress.as_ref(), &view);
+                    i.state_mut().progress = next;
                 });
                 self.settle_in(account, Err(view))
             }
         };
-        if self.account() == account {
+        if self.has_account(account) {
             self.refresh_and_sync(false).await;
             if let Some(id) = made {
                 self.check_github_after_flow(&id, account);
@@ -5154,7 +6841,7 @@ impl Core {
     ) -> Res<T> {
         let r = f.await;
         let out = self.settle_in(account, r);
-        if self.account() == account {
+        if self.has_account(account) {
             self.refresh_and_sync(false).await;
         }
         out
@@ -5177,7 +6864,7 @@ impl Core {
     }
 
     pub async fn pause(self: &Arc<Self>, id: &str) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         self.act(account, async {
             lifecycle::pause(&client, id).await.map_err(ErrorView::from)
         })
@@ -5189,11 +6876,11 @@ impl Core {
     pub async fn resume(self: &Arc<Self>, id: &str) -> Res<()> {
         // Only a sandbox connected from this computer, to an ADE this build knows, gets its
         // ADE synced after a resume.
-        let (client, account, sync) = self.signed_in_with(|i| {
+        let (client, account, sync) = self.signed_in_for_sandbox_with(id, |i| {
             let ade = i
-                .data
+                .data()
                 .pinned_ade_of(id)
-                .filter(|_| i.data.connected.contains(id))?;
+                .filter(|_| i.data().connected.contains(id))?;
             i.sync_version(ade).map(|v| (ade, v))
         })?;
         let r = async {
@@ -5220,9 +6907,9 @@ impl Core {
     /// whose connection the delete cuts, waits for the delete to end, and shows its error only
     /// when the sandbox is still there (`deleted_here`).
     pub async fn delete(self: &Arc<Self>, id: &str) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         self.update_in(account, |i| {
-            *i.data.deleting.entry(id.to_string()).or_default() += 1;
+            *i.data_mut().deleting.entry(id.to_string()).or_default() += 1;
         });
         let r = self
             .act(account, async {
@@ -5232,40 +6919,38 @@ impl Core {
             })
             .await;
         self.update_in(account, |i| {
-            if let Some(n) = i.data.deleting.get_mut(id) {
+            if let Some(n) = i.data_mut().deleting.get_mut(id) {
                 *n -= 1;
                 if *n == 0 {
-                    i.data.deleting.remove(id);
+                    i.data_mut().deleting.remove(id);
                 }
             }
             if r.is_ok() {
-                i.data.deleted.insert(id.to_string());
+                i.data_mut().deleted.insert(id.to_string());
             }
         });
         // The flows that wait for it look again.
         self.deletes_ended.send_modify(|n| *n = n.wrapping_add(1));
         if r.is_ok() {
             self.update_in(account, |i| {
-                i.data.ade_versions.remove(id);
-                i.data.update_pending.remove(id);
-                i.data.desktop_behind.remove(id);
-                i.data.open_probes.retain(|(m, _), _| m != id);
-                i.data.steps_done.retain(|(m, _)| m != id);
-                i.data.steps_holding.retain(|(m, _)| m != id);
-                i.state.next_steps.retain(|s| s.sandbox_id != id);
-                // The full refresh drops its Later from the settings.
-                i.data.github.remove(id);
-                i.data.github_holding.remove(id);
-                // A progress of this sandbox can only retry a sandbox that is gone.
-                let of_this = i.state.progress.as_ref().map(|p| p.machine_id.as_deref());
+                let d = i.data_mut();
+                d.ade_versions.remove(id);
+                d.update_pending.remove(id);
+                d.desktop_behind.remove(id);
+                d.open_probes.retain(|(m, _), _| m != id);
+                d.steps_done.retain(|(m, _)| m != id);
+                d.steps_holding.retain(|(m, _)| m != id);
+                d.github.remove(id);
+                d.github_holding.remove(id);
+                i.state_mut().next_steps.retain(|s| s.sandbox_id != id);
+                let of_this = i.state().progress.as_ref().map(|p| p.machine_id.as_deref());
                 if of_this == Some(Some(id)) {
                     i.clear_progress();
                 }
                 i.rebuild();
             });
             self.forget(id, account).await;
-            // Its SSH host (Orca, Paseo) goes too. The delete itself succeeded, so a failure
-            // here is only logged; the next full refresh removes a host whose sandbox is not listed.
+            // Its SSH host (Orca, Paseo) goes too.
             let (home, gone) = (self.home.clone(), id.to_string());
             match tokio::task::spawn_blocking(move || ssh_config::remove_host(&home, &gone)).await {
                 Ok(Ok(_)) => {}
@@ -5281,7 +6966,7 @@ impl Core {
     }
 
     pub async fn resize(self: &Arc<Self>, id: &str, vcpus: u32, mem_mib: u32) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         self.act(account, async {
             lifecycle::resize(&client, id, vcpus, mem_mib)
                 .await
@@ -5291,7 +6976,7 @@ impl Core {
     }
 
     pub async fn set_auto_sleep(self: &Arc<Self>, id: &str, seconds: i64) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         self.act(account, async {
             lifecycle::set_auto_sleep(&client, id, seconds)
                 .await
@@ -5316,7 +7001,7 @@ impl Core {
     )> {
         let (client, account, (org, allowed, sizes)) = self.signed_in_with(|i| {
             let sizes = i
-                .state
+                .state()
                 .sizes
                 .iter()
                 .map(|s| crate::api::MachineSpec {
@@ -5324,7 +7009,12 @@ impl Core {
                     mem_mib: s.mem_mib,
                 })
                 .collect::<Vec<_>>();
-            (i.state.org_id.clone(), i.state.orbs.allowed, sizes)
+            let org = i
+                .state()
+                .org_id
+                .clone()
+                .or_else(|| i.inner.target_org.as_ref().map(|(_, o)| o.clone()));
+            (org, i.state().orbs.allowed, sizes)
         })?;
         Ok((client, account, org, allowed, sizes))
     }
@@ -5343,7 +7033,7 @@ impl Core {
     /// The provider sandbox of workspace `org`, as the last refresh read it.
     fn orbs_provider(&self, account: u64, org: &str) -> Option<Machine> {
         self.read_in(account, |i| {
-            crate::orbs::find_provider(&i.data.machines, org)
+            crate::orbs::find_provider(&i.data().machines, org)
                 .ok()
                 .flatten()
                 .cloned()
@@ -5364,7 +7054,7 @@ impl Core {
             crate::orbs::OrbsStep::Creating
         };
         let busy = self.update_in(account, |i| {
-            let busy = i.data.orbs_flow.is_some();
+            let busy = i.data().orbs_flow.is_some();
             if !busy {
                 i.orbs_step(&org, Some(first));
             }
@@ -5401,8 +7091,8 @@ impl Core {
             i.orbs_step(org, None);
             // After a switch to another workspace, its view keeps out of this one's.
             if let (Ok(done), true) = (&r, i.selects(org)) {
-                i.state.orbs.provider_id = Some(done.provider_id.clone());
-                i.state.orbs.status = done.status.clone();
+                i.state_mut().orbs.provider_id = Some(done.provider_id.clone());
+                i.state_mut().orbs.status = done.status.clone();
             }
         });
         let done = r.map_err(ErrorView::from)?;
@@ -5416,14 +7106,12 @@ impl Core {
     /// Reads the provider's status into the state. A provider that is not running has none.
     /// A key that expires within a month is renewed (`orbs::renew_due`).
     pub async fn orbs_refresh(self: &Arc<Self>) -> Res<()> {
-        // The workspace, its plan and its sizes as they are when the read starts: the user may
-        // pick another workspace while the provider answers.
         let (client, account, org, allowed, sizes) = self.orbs_selection()?;
         let Some(org) = org else { return Ok(()) };
         let Some(provider) = self.orbs_provider(account, &org) else {
             self.update_in(account, |i| {
-                i.state.orbs.provider_id = None;
-                i.state.orbs.status = None;
+                i.state_mut().orbs.provider_id = None;
+                i.state_mut().orbs.status = None;
             });
             return Ok(());
         };
@@ -5437,22 +7125,18 @@ impl Core {
         let renew = status
             .as_ref()
             .is_some_and(|s| crate::orbs::renew_due(s, Utc::now()));
-        // After a switch to another workspace, this status is not that workspace's view.
         self.update_in(account, |i| {
             if i.selects(&org) {
-                i.state.orbs.provider_id = Some(provider.id.clone());
-                i.state.orbs.status = status;
+                i.state_mut().orbs.provider_id = Some(provider.id.clone());
+                i.state_mut().orbs.status = status;
             }
         });
         if renew {
             if !allowed {
                 return Err(ErrorView::other(ORBS_NEED_PAID));
             }
-            // The key is `org`'s: it renews in `org` also after a switch, or it could expire
-            // before the user picks `org` again. Its steps and the status it ends with show
-            // only while `org` is selected (`orbs_step`, `orbs_install`).
             let free = self.update_in(account, |i| {
-                let free = i.data.orbs_flow.is_none();
+                let free = i.data().orbs_flow.is_none();
                 if free {
                     i.orbs_step(&org, Some(crate::orbs::OrbsStep::Installing));
                 }
@@ -5467,7 +7151,12 @@ impl Core {
 
     /// Opens the sign-in terminal on the provider: it signs in to Amp and adds the provider.
     pub async fn orbs_sign_in(self: &Arc<Self>) -> Res<()> {
-        let (_, account, org) = self.signed_in_with(|i| i.state.org_id.clone())?;
+        let (_, account, org) = self.signed_in_with(|i| {
+            i.state()
+                .org_id
+                .clone()
+                .or_else(|| i.inner.target_org.as_ref().map(|(_, o)| o.clone()))
+        })?;
         let provider = org.and_then(|o| self.orbs_provider(account, &o));
         let r = match provider {
             Some(p) => {
@@ -5481,7 +7170,12 @@ impl Core {
 
     /// Imports Amp's orb image again now, on the provider.
     pub async fn orbs_rebuild_image(self: &Arc<Self>) -> Res<()> {
-        let (client, account, org) = self.signed_in_with(|i| i.state.org_id.clone())?;
+        let (client, account, org) = self.signed_in_with(|i| {
+            i.state()
+                .org_id
+                .clone()
+                .or_else(|| i.inner.target_org.as_ref().map(|(_, o)| o.clone()))
+        })?;
         let provider = org.and_then(|o| self.orbs_provider(account, &o));
         let r = match provider {
             Some(p) => crate::orbs::rebuild_image(&client, &p.id)
@@ -5498,7 +7192,12 @@ impl Core {
 
     /// Removes Amp orbs from the selected workspace (`orbs::remove`).
     pub async fn orbs_remove(self: &Arc<Self>) -> Res<()> {
-        let (client, account, org) = self.signed_in_with(|i| i.state.org_id.clone())?;
+        let (client, account, org) = self.signed_in_with(|i| {
+            i.state()
+                .org_id
+                .clone()
+                .or_else(|| i.inner.target_org.as_ref().map(|(_, o)| o.clone()))
+        })?;
         let Some(org) = org else {
             return self.settle(Err(ErrorView::other("Pick a workspace first")));
         };
@@ -5506,7 +7205,7 @@ impl Core {
             return self.settle(Err(ErrorView::other("Amp orbs are not set up here")));
         };
         let busy = self.update_in(account, |i| {
-            let busy = i.data.orbs_flow.is_some();
+            let busy = i.data().orbs_flow.is_some();
             if !busy {
                 i.orbs_step(&org, Some(crate::orbs::OrbsStep::Removing));
             }
@@ -5523,8 +7222,8 @@ impl Core {
         self.update_in(account, |i| {
             i.orbs_step(&org, None);
             if r.is_ok() && i.selects(&org) {
-                i.state.orbs.provider_id = None;
-                i.state.orbs.status = None;
+                i.state_mut().orbs.provider_id = None;
+                i.state_mut().orbs.status = None;
             }
         });
         self.act(account, std::future::ready(r)).await
@@ -5543,7 +7242,7 @@ impl Core {
         let ade = Ade::Amp;
         self.check_app_first(ade).await?;
         let client = self
-            .read_in(account, |i| i.client.clone())
+            .read_in(account, |i| i.client().cloned())
             .flatten()
             .ok_or_else(account_changed)?;
         sandbox::ensure_running(&client, id)
@@ -5559,7 +7258,7 @@ impl Core {
 
     /// Sets the ADE up again on the sandbox at the desktop version.
     pub async fn reinstall(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
-        let account = self.account();
+        let account = self.account_for_sandbox(id);
         let r = self.reinstall_now(id, ade).await;
         let r = self.unless_deleted(account, Some(id), r);
         self.note_ade_error(account, &r);
@@ -5567,7 +7266,7 @@ impl Core {
     }
 
     async fn reinstall_now(self: &Arc<Self>, id: &str, ade: Option<Ade>) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         let r = async {
             let ade = self.ade_for(id, ade)?;
             let v = self.desktop_version(ade).await?;
@@ -5581,7 +7280,7 @@ impl Core {
     }
 
     pub async fn agent_sign_in(self: &Arc<Self>, id: &str, agent: Agent) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         let open = self.open.clone();
         let gate = self.gate(account);
         let r = async {
@@ -5602,7 +7301,7 @@ impl Core {
     /// Whether `agent` is signed in on the sandbox. One status exec, and only when the
     /// sandbox is running: a sleeping sandbox answers false without being woken.
     pub async fn agent_status(&self, id: &str, agent: Agent) -> Res<bool> {
-        let client = self.client()?;
+        let (client, _) = self.signed_in_for_sandbox(id)?;
         let machine = client.machine(id).await.map_err(ErrorView::from)?;
         if machine.state != "running" {
             return Ok(false);
@@ -5619,11 +7318,9 @@ impl Core {
         let _ = self.settings.set(settings);
     }
 
-    /// Checks GitHub on sandbox `id` once, when it runs: when its details open. One exec
-    /// (`github::status`), never on a timer. A sandbox that does not run, a sign-in that runs
-    /// or a check that fails leaves what the app knows as it is.
+    /// Checks GitHub on sandbox `id` once, when it runs: when its details open.
     pub async fn github_status(self: &Arc<Self>, id: &str) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         self.check_github(&client, id, account, false).await;
         Ok(())
     }
@@ -5639,15 +7336,14 @@ impl Core {
         if self.settings.get().is_none() {
             return;
         }
-        let Ok(client) = self.client() else { return };
+        let Some(client) = self.client_for_account(account) else {
+            return;
+        };
         let (core, id) = (self.clone(), id.to_string());
         tokio::spawn(async move { core.check_github(&client, &id, account, hold).await });
     }
 
-    /// `github_status` for a flow of `account`. `hold`: the check ends a connect or create,
-    /// which the user may have left for the ADE's window. An offer to sign in then holds the
-    /// popover, and shows a hidden one without the focus, as a next step does
-    /// (`show_next_step`).
+    /// `github_status` for a flow of `account`.
     async fn check_github(self: &Arc<Self>, client: &Client, id: &str, account: u64, hold: bool) {
         match client.machine(id).await {
             Ok(m) if m.state == "running" => {}
@@ -5665,25 +7361,25 @@ impl Core {
             }
         };
         let show = self.update_in(account, |i| {
-            if i.data.github.get(id).is_some_and(Github::signing) {
+            if i.data().github.get(id).is_some_and(Github::signing) {
                 return false;
             }
-            let next = match (status, i.data.github.remove(id)) {
+            let next = match (status, i.data_mut().github.remove(id)) {
                 // The block of a sign-in just now stays until Done.
                 (github::Status::SignedIn { login }, Some(Github::SignedIn { just, .. })) => {
                     Github::SignedIn { login, just }
                 }
                 (s, _) => Github::from(s),
             };
-            i.data.github.insert(id.to_string(), next);
+            i.data_mut().github.insert(id.to_string(), next);
             i.github_views();
             if !i.offers_github(id) {
-                i.data.github_holding.remove(id);
+                i.data_mut().github_holding.remove(id);
                 return false;
             }
-            let hold = hold && i.steps_shown.show(id) && i.in_view(id);
+            let hold = hold && i.inner.steps_shown.show(id) && i.in_view(id);
             if hold {
-                i.data.github_holding.insert(id.to_string());
+                i.data_mut().github_holding.insert(id.to_string());
             }
             hold
         });
@@ -5696,19 +7392,15 @@ impl Core {
     /// when the account changed.
     fn set_github(&self, account: u64, id: &str, g: Github) -> bool {
         self.update_in(account, |i| {
-            i.data.github.insert(id.to_string(), g);
+            i.data_mut().github.insert(id.to_string(), g);
             i.github_views();
         })
         .is_some()
     }
 
-    /// Signs GitHub's CLI in on sandbox `id` (`github::sign_in`): wakes it, starts gh's login,
-    /// copies its one-time code to this computer's clipboard, opens GitHub's page in the
-    /// browser and waits for gh. Then git uses gh for github.com, and gets a name and email
-    /// where it has none. One sign-in per sandbox runs at a time: another click does nothing.
-    /// Cancel (`github_cancel`) ends it with nothing to show.
+    /// Signs GitHub's CLI in on sandbox `id` (`github::sign_in`).
     pub async fn github_sign_in(self: &Arc<Self>, id: &str) -> Res<()> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         let (tx, rx) = watch::channel(false);
         {
             let mut flows = self.flows();
@@ -5717,15 +7409,12 @@ impl Core {
             }
             flows.insert(id.to_string(), (account, tx));
         }
-        // The sign-in holds the popover while it waits, as a new next step does: GitHub's page
-        // takes the focus, and the code and the wait must stay in sight. It starts from the
-        // popover, so the hold only keeps it; it never shows it or takes the focus.
         self.update_in(account, |i| {
-            i.data.github.insert(id.to_string(), Github::Starting);
-            if i.steps_shown.show(id) && i.in_view(id) {
-                i.data.github_holding.insert(id.to_string());
+            i.data_mut().github.insert(id.to_string(), Github::Starting);
+            if i.inner.steps_shown.show(id) && i.in_view(id) {
+                i.data_mut().github_holding.insert(id.to_string());
             } else {
-                i.data.github_holding.remove(id);
+                i.data_mut().github_holding.remove(id);
             }
             i.github_views();
         });
@@ -5735,7 +7424,6 @@ impl Core {
             move |d: github::Device| async move { core.show_github_code(account, &sid, d).await };
         let r = github::sign_in(&client, id, show, rx, &gate).await;
         if let Err(e) = &r {
-            // Its text holds no path or token from the sandbox.
             self.log(format!("GitHub on sandbox {id}: sign-in failed: {e:#}"));
         }
         {
@@ -5751,16 +7439,13 @@ impl Core {
             },
             _ => Github::SignedOut,
         };
-        // Done waiting: the popover hides on blur again. Signed in, it still shows the account
-        // until the user moves on.
         self.update_in(account, |i| {
-            i.data.github.insert(id.to_string(), next);
-            i.data.github_holding.remove(id);
+            i.data_mut().github.insert(id.to_string(), next);
+            i.data_mut().github_holding.remove(id);
             i.github_views();
         });
         let out = self.settle_in(account, r.map(drop).map_err(|e| ErrorView::from_anyhow(&e)));
-        if out.is_err() && self.account() == account {
-            // What gh says now: it may have signed in before git could be set up, or be gone.
+        if out.is_err() && self.has_account(account) {
             self.check_github(&client, id, account, false).await;
         }
         out
@@ -5780,7 +7465,6 @@ impl Core {
         id: &str,
         device: github::Device,
     ) -> anyhow::Result<()> {
-        // pbcopy blocks for a moment, so off the async runtime.
         let (core, code) = (self.clone(), device.code.clone());
         let copied = tokio::task::spawn_blocking(move || {
             guarded(&core.gate(account), || core.clipboard.copy_plain(&code))
@@ -5801,8 +7485,7 @@ impl Core {
             .map_err(|e| anyhow::anyhow!(e.message))
     }
 
-    /// Cancel on the GitHub sign-in of sandbox `id`: its flow stops gh, and the block offers
-    /// the sign-in again once gh stopped (`Github::Stopping` until then).
+    /// Cancel on the GitHub sign-in of sandbox `id`.
     pub fn github_cancel(&self, id: &str) {
         let running = match self.flows().get(id) {
             Some((_, tx)) => tx.send(true).is_ok(),
@@ -5814,8 +7497,18 @@ impl Core {
             Github::SignedOut
         };
         self.update(|i| {
-            if i.data.github.get(id).is_some_and(Github::signing) {
-                i.data.github.insert(id.to_string(), next);
+            let mut changed = false;
+            if i.draft.github.get(id).is_some_and(Github::signing) {
+                i.draft.github.insert(id.to_string(), next.clone());
+                changed = true;
+            }
+            for slot in &mut i.slots {
+                if !slot.expired && slot.data.github.get(id).is_some_and(Github::signing) {
+                    slot.data.github.insert(id.to_string(), next.clone());
+                    changed = true;
+                }
+            }
+            if changed {
                 i.github_views();
             }
         });
@@ -5823,10 +7516,11 @@ impl Core {
 
     /// Open page again: GitHub's page of the sign-in that waits on sandbox `id`.
     pub fn github_open_page(self: &Arc<Self>, id: &str) -> Res<()> {
-        let (_, account, url) = self.signed_in_with(|i| match i.data.github.get(id) {
-            Some(Github::Signing { device, .. }) => Some(device.url.clone()),
-            _ => None,
-        })?;
+        let (_, account, url) =
+            self.signed_in_for_sandbox_with(id, |i| match i.data().github.get(id) {
+                Some(Github::Signing { device, .. }) => Some(device.url.clone()),
+                _ => None,
+            })?;
         let url = url.ok_or_else(|| ErrorView::other("No GitHub sign-in waits on this sandbox"))?;
         self.open_for(account, &url)
     }
@@ -5834,24 +7528,34 @@ impl Core {
     /// Done on the block that says GitHub signed in on sandbox `id`: the block goes.
     pub fn github_done(&self, id: &str) {
         self.update(|i| {
-            if let Some(Github::SignedIn { just, .. }) = i.data.github.get_mut(id) {
+            let mut changed = false;
+            if let Some(Github::SignedIn { just, .. }) = i.draft.github.get_mut(id) {
                 *just = None;
+                changed = true;
+            }
+            for slot in &mut i.slots {
+                if !slot.expired
+                    && let Some(Github::SignedIn { just, .. }) = slot.data.github.get_mut(id)
+                {
+                    *just = None;
+                    changed = true;
+                }
+            }
+            if changed {
                 i.github_views();
             }
         });
     }
 
-    /// Later on the GitHub sign-in offer of sandbox `id`: the block offers it there no more,
-    /// also after a restart (the settings keep it for this user). The details keep their
-    /// Sign in. Without a known user, or the settings, it lasts until the app quits.
+    /// Later on the GitHub sign-in offer of sandbox `id`.
     pub async fn github_later(self: &Arc<Self>, id: &str) -> Res<()> {
-        let (_, account) = self.signed_in()?;
+        let (_, account) = self.signed_in_for_sandbox(id)?;
         let user = self
             .update_in(account, |i| {
-                i.data.github_later.insert(id.to_string());
-                i.data.github_holding.remove(id);
+                i.data_mut().github_later.insert(id.to_string());
+                i.data_mut().github_holding.remove(id);
                 i.github_views();
-                i.data.user()
+                i.data().user()
             })
             .flatten();
         let (Some(store), Some(user)) = (self.settings.get().cloned(), user) else {
@@ -5867,23 +7571,19 @@ impl Core {
             Ok(Err(e)) => e,
             Err(e) => e.to_string(),
         };
-        // Later holds for this run all the same.
         self.settle_in(
             account,
             Err(ErrorView::other(format!("Could not save Later: {err}"))),
         )
     }
 
-    /// Reads which GitHub sign-ins the user put off, and drops those of sandboxes that
-    /// `listed`, the account's whole machine list, no longer has. Only in the app
-    /// (`set_settings`). Settings that cannot be read keep what this run knows, and go to the
-    /// log.
+    /// Reads which GitHub sign-ins the user put off.
     async fn load_github_later(self: &Arc<Self>, listed: &Listed) {
         let Some(store) = self.settings.get().cloned() else {
             return;
         };
         let account = listed.account;
-        let Some(Some(user)) = self.read_in(account, |i| i.data.user()) else {
+        let Some(Some(user)) = self.read_in(account, |i| i.data().user()) else {
             return;
         };
         let (core, ids) = (self.clone(), listed.ids.clone());
@@ -5897,20 +7597,19 @@ impl Core {
             Err(e) => return self.log(format!("GitHub Later: {e}")),
         };
         self.update_in(account, |i| {
-            i.data.github_later.retain(|id| listed.ids.contains(id));
-            i.data.github_later.extend(saved);
+            i.data_mut()
+                .github_later
+                .retain(|id| listed.ids.contains(id));
+            i.data_mut().github_later.extend(saved);
             i.github_views();
         });
     }
 
     // ---- a GitHub repo for a host ADE (Paradev's repo step) ----
 
-    /// The user's GitHub repos, for the repo picker of sandbox `id`: wakes it, then asks
-    /// GitHub's CLI there once (`repos::list`). What that says of GitHub there goes in
-    /// `state.github`, as a check does (`check_github`). An error when gh is missing or not
-    /// signed in, or the list fails. Never on a timer.
+    /// The user's GitHub repos, for the repo picker of sandbox `id`.
     pub async fn github_repos(self: &Arc<Self>, id: &str) -> Res<Vec<RepoView>> {
-        let (client, account) = self.signed_in()?;
+        let (client, account) = self.signed_in_for_sandbox(id)?;
         let name = self.sandbox_name(account, id).await?;
         let name = if name.is_empty() {
             id.to_string()
@@ -5932,17 +7631,16 @@ impl Core {
             },
         };
         self.update_in(account, |i| {
-            if i.data.github.get(id).is_some_and(Github::signing) {
+            if i.data().github.get(id).is_some_and(Github::signing) {
                 return;
             }
-            let next = match (known, i.data.github.remove(id)) {
-                // The block of a sign-in just now stays until Done.
+            let next = match (known, i.data_mut().github.remove(id)) {
                 (Github::SignedIn { login, .. }, Some(Github::SignedIn { just, .. })) => {
                     Github::SignedIn { login, just }
                 }
                 (g, _) => g,
             };
-            i.data.github.insert(id.to_string(), next);
+            i.data_mut().github.insert(id.to_string(), next);
             i.github_views();
         });
         match listed {
@@ -5962,14 +7660,7 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Brings GitHub repo `repo` (`owner/name`, or its `https://github.com/` URL, checked by
-    /// `RepoName::parse`) to sandbox `id` as a project of its host ADE (Paradev), and opens the
-    /// app on it (`bring_repo`). It needs the sandbox's repo step (`StepKind::AddRepo`), whose
-    /// `repo` says how it goes: cloning, then ready until Done, or failed with why. One flow per
-    /// sandbox runs at a time: another click while one runs does nothing. Cancel
-    /// (`cancel_repo`) kills the app's CLI, and the flow ends with nothing more. A failure
-    /// goes on the step, and comes back as the error only when the step is gone. While it runs,
-    /// and after it opened the app, it holds the popover as an Open does.
+    /// Brings GitHub repo `repo` to sandbox `id` as a project of its host ADE (Paradev).
     pub async fn open_repo(self: &Arc<Self>, id: &str, repo: &str) -> Res<()> {
         let ade = Ade::Paradev;
         let Some(repo) = RepoName::parse(repo) else {
@@ -5977,15 +7668,13 @@ impl Core {
                 "InstaADE clones only a GitHub repo: owner/repo or https://github.com/owner/repo.",
             ));
         };
-        let (client, account, has_step) = self.signed_in_with(|i| {
-            i.state
+        let (client, account, has_step) = self.signed_in_for_sandbox_with(id, |i| {
+            i.state()
                 .next_steps
                 .iter()
                 .any(|s| s.is(id, ade) && s.kind == Some(StepKind::AddRepo))
         })?;
         if !has_step {
-            // The picker comes only from the repo step. Open does not bring a step back after
-            // Done, so the error names no button.
             return Err(ErrorView::other(format!(
                 "{}'s repo step is no longer on this sandbox, so nothing was cloned.",
                 ade.name()
@@ -6009,9 +7698,6 @@ impl Core {
             error: None,
         };
         self.set_repo(account, id, ade, cloning);
-        // Paradev takes the focus once it opens the project, so the flow holds the popover as
-        // an Open does (`open_in_ade`): from here on, under its own number. One that fails or
-        // is cancelled opens nothing, and ends only its own hold.
         let hold = self.hold_for_open(account);
         let r = self
             .bring_repo(ade, id, &client, account, &repo, &stop)
@@ -6026,7 +7712,6 @@ impl Core {
             }
         }
         if stop.load(Ordering::SeqCst) {
-            // Cancel put the step back to the choice already.
             self.log(format!(
                 "{}: the clone of {repo} on sandbox {id} was cancelled",
                 ade.name()
@@ -6057,14 +7742,12 @@ impl Core {
         if shown { Ok(()) } else { r }
     }
 
-    /// Puts `repo` on the repo step of sandbox `id` in `ade`, for a flow of `account`, and
-    /// keeps it for the step's next showing (`Data::repos`). False when the account changed or
-    /// the step is gone.
+    /// Puts `repo` on the repo step of sandbox `id` in `ade`, for a flow of `account`.
     fn set_repo(&self, account: u64, id: &str, ade: Ade, repo: RepoStepView) -> bool {
         self.update_in(account, |i| {
-            i.data.repos.insert(id.to_string(), repo.clone());
+            i.data_mut().repos.insert(id.to_string(), repo.clone());
             let step = i
-                .state
+                .state_mut()
                 .next_steps
                 .iter_mut()
                 .find(|s| s.is(id, ade) && s.kind == Some(StepKind::AddRepo));
@@ -6206,8 +7889,13 @@ impl Core {
         }
         let cloning = |r: &RepoStepView| r.status == RepoStatus::Cloning;
         self.update(|i| {
-            if i.data.repos.get(id).is_some_and(cloning) {
-                i.data.repos.remove(id);
+            if i.draft.repos.get(id).is_some_and(cloning) {
+                i.draft.repos.remove(id);
+            }
+            for slot in &mut i.slots {
+                if !slot.expired && slot.data.repos.get(id).is_some_and(cloning) {
+                    slot.data.repos.remove(id);
+                }
             }
             for s in i
                 .state
@@ -6220,11 +7908,9 @@ impl Core {
         });
     }
 
-    /// The SSH login command to show and copy, with the sandbox's ordinary token: the user
-    /// runs it, and it wakes the sandbox. The details view shows a failure next to the SSH row,
-    /// so this leaves `state.error` alone.
+    /// The SSH login command to show and copy, with the sandbox's ordinary token.
     pub async fn ssh_command(self: &Arc<Self>, id: &str) -> Res<String> {
-        let r = match self.signed_in() {
+        let r = match self.signed_in_for_sandbox(id) {
             Ok((client, account)) => self.login_command(&client, id, account).await,
             Err(e) => Err(e),
         };
@@ -6246,11 +7932,9 @@ impl Core {
         Ok(ssh::display_command(&t))
     }
 
-    /// Opens the sandbox's SSH login in a terminal, with its ordinary token, built from the
-    /// token's fields (`ssh::login_args`), never from the command string the server formats. A
-    /// host or token that is not plain opens nothing.
+    /// Opens the sandbox's SSH login in a terminal, with its ordinary token.
     pub async fn open_ssh(self: &Arc<Self>, id: &str) -> Res<()> {
-        let (client, account) = match self.signed_in() {
+        let (client, account) = match self.signed_in_for_sandbox(id) {
             Ok(v) => v,
             Err(e) => return self.settle(Err(e)),
         };
@@ -6270,13 +7954,48 @@ impl Core {
     }
 
     pub async fn add_mcp(self: &Arc<Self>, which: McpClient) -> Res<()> {
-        let (client, account) = self.signed_in()?;
-        let r = mcp::add(
+        let (client, account, is_api_key) = {
+            let g = self.lock();
+            let selected_id = g.state.selected_account_id.as_deref();
+            let idx = selected_id
+                .and_then(|aid| {
+                    g.slots.iter().position(|s| {
+                        !s.expired
+                            && s.client.is_some()
+                            && s.auth_method == AuthMethod::Oauth
+                            && s.id == aid
+                    })
+                })
+                .or_else(|| {
+                    g.slots.iter().position(|s| {
+                        !s.expired && s.client.is_some() && s.auth_method == AuthMethod::Oauth
+                    })
+                })
+                .or_else(|| {
+                    selected_id.and_then(|aid| {
+                        g.slots
+                            .iter()
+                            .position(|s| !s.expired && s.client.is_some() && s.id == aid)
+                    })
+                })
+                .or_else(|| {
+                    g.slots
+                        .iter()
+                        .position(|s| !s.expired && s.client.is_some())
+                })
+                .ok_or_else(not_signed_in)?;
+            let slot = &g.slots[idx];
+            let client = slot.client.clone().ok_or_else(not_signed_in)?;
+            let api_key_session = slot.session.as_ref().is_some_and(|s| s.is_api_key());
+            (client, slot.account, api_key_session)
+        };
+        let r = mcp::add_with_session(
             &client,
             &mcp::mcp_url(&self.base),
             &self.home,
             which,
             self.keys.clone(),
+            is_api_key,
             Arc::new(self.gate(account)),
         )
         .await
@@ -6561,6 +8280,8 @@ mod tests {
         let want: std::collections::BTreeSet<&str> = [
             "signedIn",
             "starting",
+            "accounts",
+            "selectedAccountId",
             "login",
             "signInCode",
             "orgs",
@@ -6821,9 +8542,9 @@ mod tests {
     async fn connecting_a_busy_sandbox_with_an_older_t3_offers_the_update() {
         let core = core_with(Arc::new(MemoryConnectedStore::default()));
         core.update(|i| {
-            i.data.machines = vec![machine("t", "org-me", "agent-browser", "running", true)];
-            i.data.me = Some(me());
-            i.data.orgs = data().orgs;
+            i.data_mut().machines = vec![machine("t", "org-me", "agent-browser", "running", true)];
+            i.data_mut().me = Some(me());
+            i.data_mut().orgs = data().orgs;
             i.rebuild();
         });
         let c = Connected {
@@ -6844,10 +8565,10 @@ mod tests {
         let store = Arc::new(MemoryConnectedStore::default());
         let core = core_with(store.clone());
         core.update(|i| {
-            i.data.machines = vec![machine("t", "org-me", "agent-browser", "running", true)];
-            i.data.templates = data().templates;
-            i.data.me = Some(me());
-            i.data.orgs = data().orgs;
+            i.data_mut().machines = vec![machine("t", "org-me", "agent-browser", "running", true)];
+            i.data_mut().templates = data().templates;
+            i.data_mut().me = Some(me());
+            i.data_mut().orgs = data().orgs;
             i.rebuild();
         });
         assert!(!core.state().sandboxes[0].connected);
@@ -6875,9 +8596,9 @@ mod tests {
     async fn connecting_a_sandbox_with_a_newer_t3_marks_the_desktop_behind() {
         let core = core_with(Arc::new(MemoryConnectedStore::default()));
         core.update(|i| {
-            i.data.machines = vec![machine("t", "org-me", "agent-browser", "running", true)];
-            i.data.me = Some(me());
-            i.data.orgs = data().orgs;
+            i.data_mut().machines = vec![machine("t", "org-me", "agent-browser", "running", true)];
+            i.data_mut().me = Some(me());
+            i.data_mut().orgs = data().orgs;
             i.rebuild();
         });
         core.finish_connect(
@@ -6920,7 +8641,16 @@ mod tests {
         )
         .unwrap();
         core.install_signed_in(session, core.account()).unwrap();
-        core.update(|i| i.data.me = Some(Me { user_id, ..me() }));
+        core.update(|i| {
+            let m = Me { user_id, ..me() };
+            if let Some(s) = i.slots.first_mut() {
+                s.cached_user_id = Some(user_id);
+                s.cached_login = Some(m.login.clone());
+                s.data.me = Some(m);
+            } else {
+                i.draft.me = Some(m);
+            }
+        });
     }
 
     /// A new core on `base` whose states go to `emitted`, as the popover gets them.
@@ -7105,7 +8835,7 @@ mod tests {
         let path = dir.path().join("connected.json");
         let (_server, base) = listing_server().await;
         let first = core_with(Arc::new(FileConnectedStore::new(path.clone())));
-        first.update(|i| i.data.me = Some(me()));
+        first.update(|i| i.data_mut().me = Some(me()));
         first.remember("m1", first.account()).await;
 
         // A restart: nothing is loaded until the account is known.
@@ -7118,26 +8848,26 @@ mod tests {
             Arc::new(|_| {}),
             PathBuf::from("/nonexistent"),
         ));
-        assert!(again.lock().data.connected.is_empty());
+        assert!(again.lock().data().connected.is_empty());
         sign_in_as(&again, &base, 7);
         again.refresh(false).await;
-        assert!(again.lock().data.connected.contains("m1"), "user 7's set");
+        assert!(again.lock().data().connected.contains("m1"), "user 7's set");
 
         again.sign_out().await.unwrap();
         assert!(
-            again.lock().data.connected.is_empty(),
+            again.lock().data().connected.is_empty(),
             "gone with the account"
         );
 
         sign_in_as(&again, &base, 8);
         again.refresh(false).await;
         assert!(
-            again.lock().data.connected.is_empty(),
+            again.lock().data().connected.is_empty(),
             "another user does not get user 7's sandboxes"
         );
         sign_in_as(&again, &base, 7);
         again.refresh(false).await;
-        assert!(again.lock().data.connected.contains("m1"), "kept on disk");
+        assert!(again.lock().data().connected.contains("m1"), "kept on disk");
     }
 
     /// `listing_server`, which also answers `/v1/me`: a full refresh on it succeeds.
@@ -7488,7 +9218,7 @@ mod tests {
         .unwrap();
         assert!(core.install_session(session, core.account()));
         core.update(|i| {
-            i.data.me = Some(me());
+            i.data_mut().me = Some(me());
             i.state.progress = Some(failed_progress("m1"));
         });
         core.delete("m1").await.unwrap();
@@ -7523,18 +9253,17 @@ mod tests {
     fn a_new_desktop_version_brings_the_connected_sandboxes() {
         let core = core_with(Arc::new(MemoryConnectedStore::default()));
         let mut i = core.lock();
-        i.data = data();
+        *i.data_mut() = data();
         assert!(
             i.set_desktop_version(Ade::T3, Some("0.1.10".into()))
-                .is_none(),
+                .is_empty(),
             "first read"
         );
-        let job = i
-            .set_desktop_version(Ade::T3, Some("0.1.11".into()))
-            .unwrap();
+        let jobs = i.set_desktop_version(Ade::T3, Some("0.1.11".into()));
+        let job = &jobs[0];
         assert_eq!(job.version, "0.1.11");
         assert_eq!(job.ids, ["a", "b"]);
-        assert!(i.set_desktop_version(Ade::T3, None).is_none());
+        assert!(i.set_desktop_version(Ade::T3, None).is_empty());
         assert_eq!(i.state.t3, None);
     }
 
@@ -7885,8 +9614,8 @@ mod tests {
         let session = Session::load_from(&base, None, store.clone()).expect("session");
         assert!(core.install_session(session, core.account()));
         core.update(|i| {
-            i.data = data();
-            i.data.connected_user = Some(7);
+            *i.data_mut() = data();
+            i.data_mut().connected_user = Some(7);
             i.rebuild();
             i.state.set_desktop(Ade::T3, Some("0.1.10".into()));
             i.state.start_at_login = true;
@@ -7905,7 +9634,7 @@ mod tests {
         let s = core.state();
         assert!(!s.signed_in);
         assert!(s.sandboxes.is_empty() && s.orgs.is_empty() && s.login.is_none());
-        assert!(core.lock().data.connected.is_empty(), "no connected set");
+        assert!(core.lock().data().connected.is_empty(), "no connected set");
         assert!(connected.load(7).contains("a"), "kept on disk for user 7");
         assert_eq!(s.t3.as_deref(), Some("0.1.10"), "desktop facts stay");
         assert_eq!(s.desktop(Ade::T3), Some("0.1.10"));
@@ -7992,7 +9721,7 @@ mod tests {
             );
             let core = Arc::new(core);
             sign_in_as(&core, &base, 7);
-            assert_eq!(core.lock().data.user(), Some(7));
+            assert_eq!(core.lock().data().user(), Some(7));
             assert_eq!(core.sign_out().await, Ok(()), "{home:?}");
             assert!(!core.state().signed_in);
             // Another account signs in, and a third one on top of it.
@@ -8189,7 +9918,7 @@ mod tests {
         tok.access_expires_at = Utc::now() + chrono::Duration::seconds(5);
         let (core, store, _keys, _ssh, _) = core_with_session(&server.uri(), tok);
         // An API call already in flight (a poll), holding the old session: it refreshes.
-        let s = core.lock().session.clone().unwrap();
+        let s = core.lock().session().clone().unwrap();
         let call = tokio::spawn(async move { s.bearer().await });
         tokio::time::sleep(Duration::from_millis(200)).await;
         core.sign_out().await.unwrap();
@@ -8230,9 +9959,9 @@ mod tests {
     async fn a_failed_connected_list_save_stays_visible_after_connect() {
         let core = core_with(Arc::new(FailingConnected));
         core.update(|i| {
-            i.data.machines = vec![machine("t", "org-me", "agent-browser", "running", true)];
-            i.data.me = Some(me());
-            i.data.orgs = data().orgs;
+            i.data_mut().machines = vec![machine("t", "org-me", "agent-browser", "running", true)];
+            i.data_mut().me = Some(me());
+            i.data_mut().orgs = data().orgs;
             i.rebuild();
         });
         core.finish_connect(
@@ -8325,14 +10054,14 @@ mod tests {
         // Another account signs in meanwhile.
         sign_in_as(&core, &base, 8);
         assert!(store.load(7).is_empty() && store.load(8).is_empty());
-        assert!(core.lock().data.connected.is_empty());
+        assert!(core.lock().data().connected.is_empty());
     }
 
     #[tokio::test]
     async fn a_connect_result_after_sign_out_is_dropped() {
         let store = Arc::new(MemoryConnectedStore::default());
         let core = core_with(store.clone());
-        core.update(|i| i.data.me = Some(me()));
+        core.update(|i| i.data_mut().me = Some(me()));
         let started = core.account();
         core.sign_out().await.unwrap();
         // The same user signs in again: still a new account count.
@@ -8350,7 +10079,7 @@ mod tests {
         .await
         .unwrap();
         assert!(store.load(7).is_empty(), "nothing remembered");
-        assert!(core.lock().data.connected.is_empty());
+        assert!(core.lock().data().connected.is_empty());
         assert_eq!(core.state().error, before.error);
     }
 
@@ -8379,8 +10108,11 @@ mod tests {
         core.sign_out().await.unwrap();
         sign_in_as(&core, &base, 8);
         call.await.unwrap();
-        assert!(core.lock().data.machines.is_empty(), "A's machines dropped");
-        assert_ne!(core.lock().data.connected_user, Some(7));
+        assert!(
+            core.lock().data().machines.is_empty(),
+            "A's machines dropped"
+        );
+        assert_ne!(core.lock().data().connected_user, Some(7));
     }
 
     #[tokio::test]
@@ -8401,7 +10133,7 @@ mod tests {
                 .contains("Could not read the list of connected sandboxes"),
             "{e:?}"
         );
-        assert!(core.lock().data.connected.is_empty());
+        assert!(core.lock().data().connected.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
     }
 
@@ -8468,12 +10200,12 @@ mod tests {
         core.sign_out().await.unwrap();
         sign_in_as(&core, &base, 8);
         core.update(|i| {
-            i.data.connected_user = Some(8);
-            i.data.connected.insert("m1".into());
+            i.data_mut().connected_user = Some(8);
+            i.data_mut().connected.insert("m1".into());
         });
         let _ = call.await.unwrap();
         assert!(store.load(8).contains("m1"), "user 8's list is untouched");
-        assert!(core.lock().data.connected.contains("m1"));
+        assert!(core.lock().data().connected.contains("m1"));
     }
 
     #[tokio::test]
@@ -8854,7 +10586,11 @@ mod tests {
         core.refresh(false).await;
         core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
         assert_eq!(core.state().error, None);
-        assert_eq!(core.lock().data.open_holds.len(), 1, "held as a success is");
+        assert_eq!(
+            core.lock().data().open_holds.len(),
+            1,
+            "held as a success is"
+        );
         let logs = core.logs.lock().unwrap().clone();
         let line = logs
             .iter()
@@ -8870,7 +10606,7 @@ mod tests {
         );
         core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
         assert_eq!(core.state().error, None);
-        assert_eq!(core.lock().data.open_holds.len(), 2);
+        assert_eq!(core.lock().data().open_holds.len(), 2);
         assert_eq!(
             *opened.lock().unwrap(),
             [cmux_opened(&app), cmux_opened(&app)]
@@ -8897,7 +10633,7 @@ mod tests {
         );
         core.refresh(false).await;
         core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
-        assert_eq!(core.lock().data.open_holds.len(), 1);
+        assert_eq!(core.lock().data().open_holds.len(), 1);
         let start = Instant::now();
         let e = core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap_err();
         assert!(
@@ -8915,7 +10651,7 @@ mod tests {
         assert!(!e.message.contains("cmux://"), "{}", e.message);
         assert_eq!(core.state().error, Some(e));
         assert_eq!(
-            core.lock().data.open_holds.len(),
+            core.lock().data().open_holds.len(),
             1,
             "the first Open's hold"
         );
@@ -8951,7 +10687,7 @@ mod tests {
         );
         assert!(!e.message.contains("ibssh_new"), "{}", e.message);
         assert_eq!(core.state().error, Some(e));
-        assert!(core.lock().data.open_holds.is_empty());
+        assert!(core.lock().data().open_holds.is_empty());
         assert_eq!(opened.lock().unwrap().len(), 1, "opened once, never again");
     }
 
@@ -9153,7 +10889,7 @@ mod tests {
         assert_eq!(s.progress, None);
         assert_eq!(s.error, None);
         // cmux pairs nothing, so the sandbox does not join the set of T3 pairings from here.
-        assert!(!core.lock().data.connected.contains("m1"));
+        assert!(!core.lock().data().connected.contains("m1"));
     }
 
     #[tokio::test]
@@ -9172,7 +10908,7 @@ mod tests {
         });
         core.refresh(false).await;
         core.open_in_ade("m1", Some(Ade::Cmux)).await.unwrap();
-        assert!(!core.lock().data.connected.contains("m1"));
+        assert!(!core.lock().data().connected.contains("m1"));
         assert!(!core.state().sandboxes[0].connected);
 
         // Open in T3 Code must pair first, not open T3 Code as if this computer had paired.
@@ -9234,6 +10970,8 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: None,
+            account_id: None,
+            org_id: None,
         })
         .await
         .unwrap();
@@ -9248,7 +10986,7 @@ mod tests {
         assert!(opened.lock().unwrap().is_empty());
         let s = core.state();
         assert_eq!((s.progress, s.error), (None, None));
-        assert!(core.lock().data.connected.is_empty(), "not connected");
+        assert!(core.lock().data().connected.is_empty(), "not connected");
         // After the refresh the create ran, it is a sandbox with no ADE, not a T3 one.
         let v = &core.state().sandboxes[0];
         assert_eq!((v.id.as_str(), v.ades.clone()), ("m1", vec![]));
@@ -9272,9 +11010,9 @@ mod tests {
             core.refresh(false).await;
             let j = serde_json::to_value(&core.state().sandboxes[0]).unwrap();
             assert_eq!(j["ades"], serde_json::json!(has), "{metadata}");
-            assert_eq!(core.lock().data.ades_of("m1"), has);
+            assert_eq!(core.lock().data().ades_of("m1"), has);
             // An action with no ADE asked still picks T3 for either.
-            assert_eq!(core.lock().data.ade_of("m1"), Some(Ade::T3));
+            assert_eq!(core.lock().data().ade_of("m1"), Some(Ade::T3));
         }
     }
 
@@ -9291,7 +11029,7 @@ mod tests {
         sign_in_as(&core, &base, 7);
         core.update(|i| {
             i.state.set_desktop(Ade::T3, Some("0.1.11".into()));
-            i.data.connected.insert("m1".into());
+            i.data_mut().connected.insert("m1".into());
         });
         core.refresh(false).await;
         let _ = core.open_in_ade("m1", Some(Ade::T3)).await;
@@ -9352,7 +11090,7 @@ mod tests {
         sign_in_as(&core, &base, 7);
         core.update(|i| {
             i.state.set_desktop(Ade::T3, Some("0.1.11".into()));
-            i.data.connected.insert("m1".into());
+            i.data_mut().connected.insert("m1".into());
         });
         core.refresh(false).await;
         assert!(core.state().sandboxes[0].connected);
@@ -9436,7 +11174,7 @@ mod tests {
         sign_in_as(&core, &base, 7);
         core.update(|i| {
             i.state.set_desktop(Ade::T3, Some(desktop.into()));
-            i.data.connected.insert("m1".into());
+            i.data_mut().connected.insert("m1".into());
         });
         core.refresh(false).await;
         let r = core.open_in_ade("m1", Some(Ade::T3)).await;
@@ -9569,13 +11307,13 @@ mod tests {
         sign_in_as(&core, &base, 7);
         core.update(|i| {
             i.state.set_desktop(Ade::T3, Some("0.1.13".into()));
-            i.data.connected.insert("m1".into());
+            i.data_mut().connected.insert("m1".into());
         });
         core.refresh(false).await;
         let dir = tempfile::tempdir().unwrap();
         let hub = t3proxy::Hub::new(
             dir.path().to_path_buf(),
-            Arc::new(t3proxy::hub::Instabox::new(Arc::new(|| None::<Client>))),
+            Arc::new(t3proxy::hub::Instabox::new(Arc::new(|_| None::<Client>))),
             Arc::new(t3proxy::hub::MemoryTokenStore::default()),
             t3proxy::runtime::Tuning::default(),
             false,
@@ -9695,14 +11433,14 @@ mod tests {
         core.update(|i| {
             i.state.set_desktop(Ade::T3, Some("0.1.13".into()));
             if connected {
-                i.data.connected.insert("m1".into());
+                i.data_mut().connected.insert("m1".into());
             }
         });
         core.refresh(false).await;
         if let Some(dir) = proxy {
             let source: t3proxy::hub::ClientSource = {
                 let core = Arc::downgrade(&core);
-                Arc::new(move || core.upgrade().and_then(|c| c.current_client()))
+                Arc::new(move |id: &str| core.upgrade().and_then(|c| c.client_for_sandbox(id)))
             };
             let hub = t3proxy::Hub::new(
                 dir.to_path_buf(),
@@ -9733,7 +11471,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = t3proxy::Hub::new(
             dir.path().to_path_buf(),
-            Arc::new(t3proxy::hub::Instabox::new(Arc::new(move || {
+            Arc::new(t3proxy::hub::Instabox::new(Arc::new(move |_| {
                 Some(client.clone())
             }))),
             Arc::new(t3proxy::hub::MemoryTokenStore::default()),
@@ -9790,7 +11528,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = t3proxy::Hub::new(
             dir.path().to_path_buf(),
-            Arc::new(t3proxy::hub::Instabox::new(Arc::new(|| None::<Client>))),
+            Arc::new(t3proxy::hub::Instabox::new(Arc::new(|_| None::<Client>))),
             Arc::new(DeniedTokenStore),
             t3proxy::runtime::Tuning::default(),
             false,
@@ -9807,6 +11545,8 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::T3),
+                account_id: None,
+                org_id: None,
             })
             .await
             .unwrap_err();
@@ -10351,7 +12091,7 @@ mod tests {
         assert_eq!((s.progress, s.error), (None, None));
         assert_eq!(s.sandboxes[0].ades, vec![]);
         // Paradev pairs nothing from here.
-        assert!(!core.lock().data.connected.contains("m1"));
+        assert!(!core.lock().data().connected.contains("m1"));
     }
 
     #[tokio::test]
@@ -10403,7 +12143,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
         assert_eq!(body["metadata"]["instabox-bridge"], "t3");
         assert_eq!(body["metadata"]["instabox-ades"], "t3,paradev");
-        assert!(!core.lock().data.connected.contains("m1"));
+        assert!(!core.lock().data().connected.contains("m1"));
     }
 
     /// `cmux_server`, whose exec answers Paradev's host check with the host service `first`,
@@ -10612,7 +12352,7 @@ mod tests {
         // The Open holds the popover, as every Open does. Its step holds nothing itself.
         assert!(core.holds_popover(), "the Open holds the popover");
         assert!(
-            core.lock().data.steps_holding.is_empty(),
+            core.lock().data().steps_holding.is_empty(),
             "its step holds nothing"
         );
         assert_eq!(
@@ -10736,7 +12476,7 @@ mod tests {
         assert!(!core.holds_popover(), "a session that fails holds nothing");
         let github = |g: Github| {
             core.update(|i| {
-                i.data.github.insert("m1".into(), g);
+                i.data_mut().github.insert("m1".into(), g);
                 i.github_views();
             })
         };
@@ -10920,7 +12660,7 @@ mod tests {
         p.core.refresh(false).await;
         let signed_in = |p: &ParadevCore| {
             p.core.update(|i| {
-                i.data.github.insert(
+                i.data_mut().github.insert(
                     "m1".into(),
                     Github::SignedIn {
                         login: Some("octocat".into()),
@@ -11837,7 +13577,7 @@ mod tests {
         });
         let ParadevCore { core, _dir, .. } = repo_core(&base, projects).await;
         assert_eq!(core.open_in_ade("m1", Some(Ade::Paradev)).await, Ok(()));
-        assert_eq!(core.lock().data.open_holds.len(), 1);
+        assert_eq!(core.lock().data().open_holds.len(), 1);
         // The Open dropped and did not show the step again (its CLI has no sessions here).
         core.update(|i| i.state.next_steps.push(paradev_step_of(StepKind::AddRepo)));
         assert_eq!(core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
@@ -11845,7 +13585,11 @@ mod tests {
             core.state().next_steps[0].repo.as_ref().unwrap().status,
             RepoStatus::Failed
         );
-        assert_eq!(core.lock().data.open_holds.len(), 1, "the Open's hold only");
+        assert_eq!(
+            core.lock().data().open_holds.len(),
+            1,
+            "the Open's hold only"
+        );
         core.release_popover();
         assert_eq!(core.open_repo("m1", "octocat/Hello-World").await, Ok(()));
         assert!(!core.holds_popover(), "a failed flow holds nothing");
@@ -11937,7 +13681,7 @@ mod tests {
             let p = paradev_core(&base, CmuxHere::Real);
             p.core.refresh(false).await;
             p.core.update(|i| {
-                i.data.github.insert(
+                i.data_mut().github.insert(
                     "m1".into(),
                     Github::SignedIn {
                         login: Some("octocat".into()),
@@ -12378,7 +14122,7 @@ mod tests {
         let s = core.state();
         assert_eq!((s.progress, s.error), (None, None));
         // Herdr pairs nothing from here.
-        assert!(!core.lock().data.connected.contains("m1"));
+        assert!(!core.lock().data().connected.contains("m1"));
     }
 
     #[tokio::test]
@@ -12438,6 +14182,8 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: Some(Ade::Herdr),
+            account_id: None,
+            org_id: None,
         })
         .await
         .unwrap();
@@ -12599,7 +14345,7 @@ mod tests {
     async fn setting_up_orbs_installs_and_opens_the_sign_in_terminal() {
         let (server, base) = orbs_server(serde_json::json!({}), "pro", ORBS_NOT_SIGNED_IN).await;
         let (core, opened) = amp_core(&base, true);
-        core.update(|i| i.data.me = None);
+        core.update(|i| i.data_mut().me = None);
         core.refresh(false).await;
         assert!(core.state().orbs.allowed);
         assert_eq!(core.orbs_set_up().await, Ok(()));
@@ -12646,7 +14392,7 @@ mod tests {
     async fn orbs_refuse_on_free() {
         let (server, base) = orbs_server(serde_json::json!({}), "free", ORBS_NOT_SIGNED_IN).await;
         let (core, opened) = amp_core(&base, true);
-        core.update(|i| i.data.me = None);
+        core.update(|i| i.data_mut().me = None);
         core.refresh(false).await;
         assert_eq!(core.state().tier, "free");
         assert!(!core.state().orbs.allowed);
@@ -12742,7 +14488,7 @@ mod tests {
     /// The user's workspaces: org-me with the provider, and the paid org-team.
     fn two_workspaces(core: &Arc<Core>) {
         core.update(|i| {
-            i.data.orgs = ["org-me", "org-team"]
+            i.data_mut().orgs = ["org-me", "org-team"]
                 .iter()
                 .map(|id| {
                     serde_json::from_value(serde_json::json!({
@@ -12759,7 +14505,7 @@ mod tests {
     async fn a_due_key_renews_in_its_own_workspace() {
         let (server, base) = orbs_renew_server(std::time::Duration::ZERO).await;
         let (core, _) = amp_core(&base, true);
-        core.update(|i| i.data.me = None);
+        core.update(|i| i.data_mut().me = None);
         core.refresh(false).await;
         two_workspaces(&core);
         core.orbs_refresh().await.unwrap();
@@ -12772,7 +14518,7 @@ mod tests {
     async fn a_due_key_renews_in_its_workspace_after_a_switch_and_shows_nothing_in_the_other() {
         let (server, base) = orbs_renew_server(std::time::Duration::from_millis(400)).await;
         let (core, _) = amp_core(&base, true);
-        core.update(|i| i.data.me = None);
+        core.update(|i| i.data_mut().me = None);
         core.refresh(false).await;
         two_workspaces(&core);
         let refresh = tokio::spawn({
@@ -12802,7 +14548,7 @@ mod tests {
         assert_eq!(s.orbs.provider_id, None);
         assert_eq!(s.orbs.step, None);
         assert!(
-            core.update(|i| i.data.orbs_flow.is_none()),
+            core.update(|i| i.data_mut().orbs_flow.is_none()),
             "the renewal ended"
         );
     }
@@ -12811,7 +14557,7 @@ mod tests {
     async fn a_setup_shows_its_steps_only_in_its_workspace() {
         let (_server, base) = orbs_server(serde_json::json!({}), "pro", ORBS_NOT_SIGNED_IN).await;
         let (core, _) = amp_core(&base, true);
-        core.update(|i| i.data.me = None);
+        core.update(|i| i.data_mut().me = None);
         core.refresh(false).await;
         two_workspaces(&core);
         core.update(|i| i.orbs_step("org-me", Some(crate::orbs::OrbsStep::Installing)));
@@ -12865,7 +14611,7 @@ mod tests {
         assert!(at("PATCH /v1/machines/m1") < at("POST /v1/machines/m1/ssh-tokens"));
         let s = core.state();
         assert_eq!((s.progress, s.error), (None, None));
-        assert!(!core.lock().data.connected.contains("m1"));
+        assert!(!core.lock().data().connected.contains("m1"));
     }
 
     #[tokio::test]
@@ -12876,9 +14622,9 @@ mod tests {
         core.refresh(false).await;
         core.open_in_ade("m1", Some(Ade::Amp)).await.unwrap();
         // The terminal takes the focus: each Open holds the popover under its own number.
-        assert_eq!(core.lock().data.open_holds.len(), 1);
+        assert_eq!(core.lock().data().open_holds.len(), 1);
         core.open_in_ade("m1", Some(Ade::Amp)).await.unwrap();
-        assert_eq!(core.lock().data.open_holds.len(), 2);
+        assert_eq!(core.lock().data().open_holds.len(), 2);
         assert!(core.holds_popover());
         assert_eq!(*opened.lock().unwrap(), [AMP_TERMINAL, AMP_TERMINAL]);
         let r = requests(&server).await;
@@ -12899,6 +14645,8 @@ mod tests {
             mem_mib: 4096,
             auto_suspend_after_seconds: Some(1800),
             ade: Some(Ade::Amp),
+            account_id: None,
+            org_id: None,
         })
         .await
         .unwrap();
@@ -12926,7 +14674,7 @@ mod tests {
             assert_eq!(e.message, ade::amp::MISSING, "{open}");
             assert!(opened.lock().unwrap().is_empty(), "nothing opened");
             // A failed Open opened nothing, so it ended its own hold.
-            assert!(core.lock().data.open_holds.is_empty(), "{open}");
+            assert!(core.lock().data().open_holds.is_empty(), "{open}");
             let r = requests(&server).await;
             assert!(
                 !r.iter().any(|x| x.ends_with("/ssh-tokens")
@@ -13147,7 +14895,7 @@ mod tests {
     }
 
     fn holds(core: &Core) -> usize {
-        core.lock().data.open_holds.len()
+        core.lock().data().open_holds.len()
     }
 
     #[tokio::test]
@@ -13369,6 +15117,8 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Herdr),
+                account_id: None,
+                org_id: None,
             })
             .await
             .unwrap_err();
@@ -13640,7 +15390,18 @@ mod tests {
             Arc::new(MemorySshStore::default()),
             home.path().to_path_buf(),
         );
-        sign_in_as(&core, &base, 7);
+        let oauth_session =
+            Session::load_from(&base, None, Arc::new(MemoryStore::with(tokens()))).unwrap();
+        core.install_signed_in(oauth_session, core.account())
+            .unwrap();
+        core.update(|i| {
+            let m = me();
+            if let Some(s) = i.slots.first_mut() {
+                s.cached_user_id = Some(m.user_id);
+                s.cached_login = Some(m.login.clone());
+                s.data.me = Some(m);
+            }
+        });
         let c = core.clone();
         let call = tokio::spawn(async move { c.add_mcp(McpClient::Codex).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -13802,9 +15563,9 @@ mod tests {
             at_step(&core, "finish", move |c| {
                 sign_in_as(c, &b, 8);
                 c.update(|i| {
-                    i.data.machines =
+                    i.data_mut().machines =
                         vec![machine("t", "org-me", "agent-browser", "running", true)];
-                    i.data.connected_user = Some(8);
+                    i.data_mut().connected_user = Some(8);
                     i.state.progress = Some(p.clone());
                     i.rebuild();
                 });
@@ -13830,7 +15591,7 @@ mod tests {
                 s.error.is_none(),
                 format!("ok={ok}: the new account shows {:?}", s.error),
             );
-            let d = core.lock().data.clone();
+            let d = core.lock().data().clone();
             c.check(
                 !d.ade_versions.contains_key("t"),
                 format!("ok={ok}: a T3 version was recorded"),
@@ -13925,7 +15686,7 @@ mod tests {
             let error = core.state().error;
             c.check(error.is_none(), format!("{case}: banner {error:?}"));
             c.check(
-                !core.lock().data.connected.contains("m1"),
+                !core.lock().data().connected.contains("m1"),
                 format!("{case}: in the new account's connected set"),
             );
         }
@@ -13999,7 +15760,7 @@ mod tests {
             let a = Session::load_from(&base, None, store.clone()).unwrap();
             assert!(core.install_session(a, core.account()));
             // A call of account A refreshes; the server holds the answer.
-            let a = core.lock().session.clone().unwrap();
+            let a = core.lock().session().clone().unwrap();
             let call = tokio::spawn(async move { a.bearer().await });
             arrived.notified().await;
             // Meanwhile a device sign-in started under account A finishes for account B
@@ -14015,7 +15776,7 @@ mod tests {
                 format!("{status}: the store holds {saved:?}, not B's tokens"),
             );
             c.check(got.is_err(), format!("{status}: A's call got {got:?}"));
-            let current = core.lock().session.clone().unwrap();
+            let current = core.lock().session().clone().unwrap();
             let token = current.current_access_token();
             c.check(
                 token.as_deref() == Some("iba_b"),
@@ -14072,7 +15833,13 @@ mod tests {
         core.install_signed_in(a, since).unwrap();
         // B's sign-in began before A's finished: it changes nothing.
         assert_eq!(core.install_signed_in(b, since), Err(account_changed()));
-        let current = || core.lock().session.clone().unwrap().current_access_token();
+        let current = || {
+            core.lock()
+                .session()
+                .clone()
+                .unwrap()
+                .current_access_token()
+        };
         assert_eq!(store.load().unwrap().unwrap().access_token, "iba_a");
         assert_eq!(current().as_deref(), Some("iba_a"));
         // Nor does the session the last run saved, read while A signed in.
@@ -14158,7 +15925,7 @@ mod tests {
         let w = watcher_ran.clone();
         at_step(&core, "session ended", move |_| w.notify_one());
         // A call of account A refreshes; the server holds the answer.
-        let a = core.lock().session.clone().unwrap();
+        let a = core.lock().session().clone().unwrap();
         let call = tokio::spawn(async move { a.bearer().await });
         arrived.notified().await;
         // Account B signs in, then gets its own MCP key and SSH token.
@@ -14176,7 +15943,12 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let shown = tokio::time::timeout(Duration::from_millis(200), signed_out.notified()).await;
-        let token = core.lock().session.clone().unwrap().current_access_token();
+        let token = core
+            .lock()
+            .session()
+            .clone()
+            .unwrap()
+            .current_access_token();
         let saved = store.load().unwrap().map(|t| t.access_token);
         let mut c = Checks::default();
         c.check(shown.is_err(), "the sign-in screen was shown");
@@ -14385,7 +16157,7 @@ mod tests {
         assert_eq!(exec_cmds(&server).await, [probe.script()]);
         let key = ("m1".to_string(), Ade::Orca);
         assert_eq!(
-            o.core.lock().data.open_probes.get(&key),
+            o.core.lock().data().open_probes.get(&key),
             Some(&probe.hash())
         );
         // Again: the same host, the stored token, the app started once more.
@@ -14403,7 +16175,7 @@ mod tests {
         // The same probe hash on record: nothing runs on the sandbox.
         assert_eq!(exec_cmds(&server).await.len(), 1);
         // Orca pairs nothing, so the sandbox does not join the T3 pairings from here.
-        assert!(!o.core.lock().data.connected.contains("m1"));
+        assert!(!o.core.lock().data().connected.contains("m1"));
     }
 
     #[tokio::test]
@@ -14441,7 +16213,7 @@ mod tests {
         assert!(hosts_of(o.home.path()).contains("Host instabox-dev-1\n"));
         let s = o.core.state();
         assert_eq!((s.progress, s.error), (None, None));
-        assert!(!o.core.lock().data.connected.contains("m1"));
+        assert!(!o.core.lock().data().connected.contains("m1"));
     }
 
     #[tokio::test]
@@ -14458,6 +16230,8 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Orca),
+                account_id: None,
+                org_id: None,
             })
             .await
             .unwrap();
@@ -14714,7 +16488,7 @@ mod tests {
         host_with(&o, "m1", &old);
         let before = hosts_of(o.home.path());
         // Signed out without the store's sign-out, so the host is still there to tempt it.
-        o.core.update(|i| i.client = None);
+        o.core.update(Inner::clear_test_clients);
         o.core.renew_ssh_hosts(None).await;
         assert_eq!(hosts_of(o.home.path()), before);
         assert!(requests(&server).await.is_empty());
@@ -14909,6 +16683,8 @@ mod tests {
                     mem_mib: 4096,
                     auto_suspend_after_seconds: Some(1800),
                     ade: Some(Ade::Orca),
+                    account_id: None,
+                    org_id: None,
                 })
                 .await
                 .unwrap_err();
@@ -15090,7 +16866,7 @@ mod tests {
         let s = p.core.state();
         assert_eq!((s.progress, s.error), (None, None));
         // Paseo pairs nothing, so the sandbox does not join the T3 pairings from here.
-        assert!(!p.core.lock().data.connected.contains("m1"));
+        assert!(!p.core.lock().data().connected.contains("m1"));
     }
 
     #[tokio::test]
@@ -15225,9 +17001,9 @@ mod tests {
         let set_done = |on: bool| {
             p.core.update(|i| {
                 if on {
-                    i.data.steps_done.insert(key.clone());
+                    i.data_mut().steps_done.insert(key.clone());
                 } else {
-                    i.data.steps_done.remove(&key);
+                    i.data_mut().steps_done.remove(&key);
                 }
             })
         };
@@ -15250,7 +17026,7 @@ mod tests {
         // Another Reconnect shows the step: a full refresh before its save keeps the Done off.
         set_done(false);
         p.core.refresh_and_find_gone(true).await;
-        assert!(!p.core.lock().data.steps_done.contains(&key));
+        assert!(!p.core.lock().data().steps_done.contains(&key));
         save().await.unwrap().unwrap();
         assert_eq!(saved(), serde_json::json!({}));
     }
@@ -15259,7 +17035,7 @@ mod tests {
     fn open_probe_of(p: &PaseoCore) -> Option<String> {
         p.core
             .lock()
-            .data
+            .data()
             .open_probes
             .get(&("m1".to_string(), Ade::Paseo))
             .cloned()
@@ -15287,7 +17063,7 @@ mod tests {
         assert_eq!(exec_cmds(&server).await.len(), 1);
         // An older probe on record (an earlier build's): this Open installs it again.
         p.core.update(|i| {
-            i.data
+            i.data_mut()
                 .open_probes
                 .insert(("m1".into(), Ade::Paseo), "0000000000000000".into())
         });
@@ -15379,14 +17155,14 @@ mod tests {
         for progress in [setup("m1", Some(ErrorView::other("x"))), setup("m2", None)] {
             p.core.update(|i| {
                 i.state.progress = Some(progress);
-                i.data.open_probes.clear();
+                i.data_mut().open_probes.clear();
             });
             p.core.refresh_probe(Ade::Paseo, "m1", account);
             p.core.probes_settled().await;
         }
         assert_eq!(exec_cmds(&server).await.len(), 2);
         // One install at a time per sandbox and ADE.
-        p.core.update(|i| i.data.open_probes.clear());
+        p.core.update(|i| i.data_mut().open_probes.clear());
         p.core
             .probing
             .lock()
@@ -15519,6 +17295,8 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Paseo),
+                account_id: None,
+                org_id: None,
             })
             .await
             .unwrap();
@@ -15723,7 +17501,7 @@ mod tests {
             assert!(p.opened.lock().unwrap().is_empty(), "Paseo did not start");
             let r = requests(&server).await;
             assert!(!r.iter().any(|x| x.starts_with("PATCH")), "no mark: {r:?}");
-            assert!(p.core.lock().data.ade_error.is_none());
+            assert!(p.core.lock().data().ade_error.is_none());
         }
     }
 
@@ -15779,6 +17557,8 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Paseo),
+                account_id: None,
+                org_id: None,
             })
             .await
         })
@@ -15820,7 +17600,7 @@ mod tests {
         assert_eq!(*p.shown.lock().unwrap(), []);
         assert_eq!(p.core.state().error, None);
         // Nothing opened, so the popover is not held, and no probe goes to the gone sandbox.
-        assert!(p.core.lock().data.open_holds.is_empty());
+        assert!(p.core.lock().data().open_holds.is_empty());
         assert!(p.opened.lock().unwrap().is_empty());
         p.core.probes_settled().await;
         assert_eq!(exec_cmds(&server).await, Vec::<String>::new());
@@ -16303,7 +18083,7 @@ mod tests {
         o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
         o.core.delete("m1").await.unwrap();
         assert!(o.core.state().next_steps.is_empty());
-        assert!(o.core.lock().data.steps_done.is_empty());
+        assert!(o.core.lock().data().steps_done.is_empty());
         o.core.probes_settled().await;
     }
 
@@ -16318,7 +18098,7 @@ mod tests {
         o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
         o.core.sign_out().await.unwrap();
         assert!(o.core.state().next_steps.is_empty());
-        assert!(o.core.lock().data.steps_done.is_empty());
+        assert!(o.core.lock().data().steps_done.is_empty());
         // A flow that began before the sign-out writes no step for the next account.
         let count = count_shows(&o.core);
         let late = o.core.show_next_step(account, orca_step("m1"), true);
@@ -16457,7 +18237,7 @@ mod tests {
         assert_eq!(seen(&o), None);
         // Open in Orca on the sandbox, which has Orca now, shows the step again and follows it.
         o.core.update(|i| {
-            i.data.machines[0]
+            i.data_mut().machines[0]
                 .metadata
                 .insert("instabox-ades".into(), "orca".into());
             i.rebuild();
@@ -16538,7 +18318,7 @@ mod tests {
         // An Open after Done shows no step, so Orca is not asked.
         let asks = o.asked.lock().unwrap().len();
         o.core.update(|i| {
-            i.data.machines[0]
+            i.data_mut().machines[0]
                 .metadata
                 .insert("instabox-ades".into(), "orca".into());
             i.rebuild();
@@ -16729,7 +18509,7 @@ mod tests {
         // Rex has the host, so the step is done, as after Done.
         assert!(r.core.state().next_steps.is_empty());
         let key = ("m1".to_string(), Ade::Rex);
-        assert!(r.core.lock().data.steps_done.contains(&key));
+        assert!(r.core.lock().data().steps_done.contains(&key));
         // The token in the host it wrote, so the CLI's output is kept clear of it.
         assert_eq!(
             *asked.lock().unwrap(),
@@ -16782,7 +18562,7 @@ mod tests {
         // The user clicked Done once, and removed the host in Rex since.
         let key = ("m1".to_string(), Ade::Rex);
         r.core.update(|i| {
-            i.data.steps_done.insert(key.clone());
+            i.data_mut().steps_done.insert(key.clone());
         });
         r.core.open_in_ade("m1", Some(Ade::Rex)).await.unwrap();
         sessions_settled(&r.core).await;
@@ -16790,9 +18570,9 @@ mod tests {
             r.core.state().next_steps,
             [rex_step("m1", Some(StepKind::AddHostShown))]
         );
-        assert!(!r.core.lock().data.steps_done.contains(&key));
+        assert!(!r.core.lock().data().steps_done.contains(&key));
         // It came with a plain Open, which holds the popover itself.
-        assert!(!r.core.lock().data.steps_holding.contains(&key));
+        assert!(!r.core.lock().data().steps_holding.contains(&key));
     }
 
     #[tokio::test]
@@ -16804,7 +18584,7 @@ mod tests {
         r.core.refresh(false).await;
         let key = ("m1".to_string(), Ade::Rex);
         r.core.connect_sandbox("m1", Some(Ade::Rex)).await.unwrap();
-        assert!(r.core.lock().data.steps_holding.contains(&key));
+        assert!(r.core.lock().data().steps_holding.contains(&key));
         sessions_settled(&r.core).await;
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert_eq!(
@@ -16812,7 +18592,7 @@ mod tests {
             [rex_step("m1", Some(StepKind::AddHostShown))]
         );
         // Rex's form has the focus now: the popover stays on top of it with the step.
-        assert!(r.core.lock().data.steps_holding.contains(&key));
+        assert!(r.core.lock().data().steps_holding.contains(&key));
         assert!(r.core.holds_popover());
         assert!(shows(&count) >= 1);
         // Escape still ends the hold.
@@ -17039,8 +18819,8 @@ mod tests {
     /// Shows the workspace `id` in the list, as a workspace switch does.
     fn show_workspace(o: &OrcaCore, id: &str) {
         o.core.update(|i| {
-            if !i.data.orgs.iter().any(|o| o.id == id) {
-                i.data.orgs.push(org(id, "pro", vec![spec(8, 16384)]));
+            if !i.data_mut().orgs.iter().any(|o| o.id == id) {
+                i.data_mut().orgs.push(org(id, "pro", vec![spec(8, 16384)]));
             }
         });
         o.core.switch_org(id).unwrap();
@@ -17096,6 +18876,8 @@ mod tests {
                 mem_mib: 4096,
                 auto_suspend_after_seconds: Some(1800),
                 ade: Some(Ade::Orca),
+                account_id: None,
+                org_id: None,
             })
             .await
             .unwrap();
@@ -17110,7 +18892,7 @@ mod tests {
         assert!(o.core.holds_popover());
         o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
         // The step's hold went, and the Open's holds: also on a screen without the step.
-        assert!(o.core.lock().data.steps_holding.is_empty());
+        assert!(o.core.lock().data().steps_holding.is_empty());
         o.core.set_screen(StepsShown::None);
         assert!(o.core.holds_popover(), "the Open keeps the popover open");
         assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
@@ -17249,13 +19031,13 @@ mod tests {
         o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
         o.core.delete("m1").await.unwrap();
         assert!(!o.core.holds_popover());
-        assert!(o.core.lock().data.steps_holding.is_empty());
+        assert!(o.core.lock().data().steps_holding.is_empty());
         o.core.refresh(false).await;
         o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
         assert!(o.core.holds_popover());
         o.core.sign_out().await.unwrap();
         assert!(!o.core.holds_popover());
-        assert!(o.core.lock().data.steps_holding.is_empty());
+        assert!(o.core.lock().data().steps_holding.is_empty());
     }
 
     #[tokio::test]
@@ -18184,7 +19966,7 @@ mod tests {
                 })
                 .await;
             assert_eq!(saved(), serde_json::json!({}));
-            assert!(!again.core.lock().data.github_later.contains("m1"));
+            assert!(!again.core.lock().data().github_later.contains("m1"));
         }
 
         #[tokio::test]
@@ -18384,6 +20166,871 @@ mod tests {
                 .await;
             again.core.github_status("m1").await.unwrap();
             assert!(view(&again.core, "m1").unwrap().later);
+        }
+    }
+
+    // ---- multi-account ----
+
+    mod multi_account {
+        use super::*;
+        use crate::auth::{AuthMethod, MemoryAccountStore, StoredAccountMeta, StoredSecret};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        fn api_machine(id: &str, name: &str, org_id: &str, state: &str) -> serde_json::Value {
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "state": state,
+                "template": {"id": "agent-browser"},
+                "spec": {"vcpus": 4, "memMiB": 8192},
+                "autoSuspendAfterSeconds": 900,
+                "metadata": {},
+                "orgId": org_id,
+                "free": false
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn mount_user(
+            server: &MockServer,
+            bearer: &str,
+            user_id: i64,
+            login: &str,
+            me_org: serde_json::Value,
+            orgs: serde_json::Value,
+            machines: serde_json::Value,
+            snapshots: serde_json::Value,
+        ) {
+            let auth_hdr = format!("Bearer {bearer}");
+            Mock::given(method("GET"))
+                .and(path("/v1/me"))
+                .and(header("authorization", auth_hdr.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "userId": user_id,
+                    "login": login,
+                    "allowedSpecs": [{"vcpus": 2, "memMiB": 4096}, {"vcpus": 4, "memMiB": 8192}],
+                    "org": me_org,
+                    "idleChoicesSeconds": [300, 900, 1800],
+                    "alwaysOnAllowed": false
+                })))
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/orgs"))
+                .and(header("authorization", auth_hdr.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "orgs": orgs
+                })))
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/machines"))
+                .and(header("authorization", auth_hdr.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "machines": machines,
+                    "nextCursor": null
+                })))
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/snapshots"))
+                .and(header("authorization", auth_hdr.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "snapshots": snapshots
+                })))
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/templates"))
+                .and(header("authorization", auth_hdr))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "templates": [{"id": "agent-browser", "os": "linux", "creatable": true, "latest": true}]
+                })))
+                .mount(server)
+                .await;
+        }
+
+        fn multi_core(
+            base: Url,
+            home: PathBuf,
+            store: Arc<MemoryAccountStore>,
+            ssh: Arc<MemorySshStore>,
+            opened: Option<Arc<Mutex<Vec<String>>>>,
+        ) -> Arc<Core> {
+            let core = Core::new(
+                base,
+                Arc::new(MemoryKeyStore::default()),
+                ssh,
+                Arc::new(MemoryConnectedStore::default()),
+                Arc::new(move |url, _| {
+                    if let Some(log) = &opened {
+                        log.lock().unwrap().push(url.to_string());
+                    }
+                    Ok(())
+                }),
+                Arc::new(|_| {}),
+                home,
+            );
+            core.set_account_store(store);
+            Arc::new(core)
+        }
+
+        #[tokio::test]
+        async fn concurrent_oauth_and_api_key_accounts_default_to_all_accounts_and_deduplicate_machines()
+         {
+            let server = MockServer::start().await;
+            mount_user(
+                &server,
+                "iba_alex",
+                7,
+                "alex",
+                serde_json::json!({"id": "org-a1", "name": "alex", "tier": "free", "kind": "personal"}),
+                serde_json::json!([
+                    {"id": "org-a1", "name": "alex", "tier": "free", "kind": "personal", "personal": true, "allowedSpecs": []},
+                    {"id": "org-a2", "name": "acme", "tier": "pro", "kind": "workspace", "personal": false, "allowedSpecs": [{"vcpus": 8, "memMiB": 16384}]}
+                ]),
+                serde_json::json!([
+                    api_machine("m1", "dev-1", "org-a1", "running"),
+                    api_machine("m_shared", "shared-box", "org-a2", "running")
+                ]),
+                serde_json::json!([
+                    {"id": "s_a1", "name": "snap-a1", "template": {"id": "agent-browser"}, "status": "ready", "orgId": "org-a1"},
+                    {"id": "s_a2", "name": "snap-a2", "template": {"id": "agent-browser"}, "status": "ready", "orgId": "org-a2"}
+                ]),
+            )
+            .await;
+            mount_user(
+                &server,
+                "ibk_sam",
+                8,
+                "sam",
+                serde_json::json!({"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal"}),
+                serde_json::json!([
+                    {"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal", "personal": true, "allowedSpecs": [{"vcpus": 4, "memMiB": 8192}]}
+                ]),
+                serde_json::json!([
+                    api_machine("m_shared", "shared-box", "org-b1", "running"),
+                    api_machine("m2", "sam-box", "org-b1", "suspended")
+                ]),
+                serde_json::json!([]),
+            )
+            .await;
+
+            let store = Arc::new(MemoryAccountStore::with_accounts(vec![
+                (
+                    StoredAccountMeta {
+                        key: "acc-alex".into(),
+                        auth_method: AuthMethod::Oauth,
+                        user_id: Some(7),
+                        login: Some("alex".into()),
+                    },
+                    StoredSecret::Tokens(tokens_of("iba_alex", 3600)),
+                ),
+                (
+                    StoredAccountMeta {
+                        key: "acc-sam".into(),
+                        auth_method: AuthMethod::ApiKey,
+                        user_id: Some(8),
+                        login: Some("sam".into()),
+                    },
+                    StoredSecret::ApiKey("ibk_sam".into()),
+                ),
+            ]));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                PathBuf::from("/nonexistent"),
+                store.clone(),
+                Arc::new(MemorySshStore::default()),
+                None,
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+
+            let s = core.state();
+            assert!(s.signed_in && !s.starting);
+            assert_eq!(s.selected_account_id, None, "defaults to All Accounts");
+            assert_eq!(s.org_id, None);
+            assert_eq!(s.accounts.len(), 2);
+            assert_eq!(s.accounts[0].auth_method, AuthMethod::Oauth);
+            assert_eq!(s.accounts[0].orgs.len(), 2);
+            assert_eq!(s.accounts[0].orgs[1].sizes[0].label, "8 vCPU / 16 GB");
+            assert_eq!(s.accounts[0].orgs[1].snapshots.len(), 1);
+            assert_eq!(s.accounts[1].auth_method, AuthMethod::ApiKey);
+            // m1, m_shared (deduped), m2.
+            let sids: Vec<_> = s.sandboxes.iter().map(|v| v.id.as_str()).collect();
+            assert_eq!(sids, ["m1", "m_shared", "m2"]);
+            assert_eq!(s.sandboxes[0].account_id, "acc-alex");
+            assert_eq!(s.sandboxes[0].account_login.as_deref(), Some("alex"));
+            assert_eq!(s.sandboxes[0].org_id, "org-a1");
+            assert_eq!(s.sandboxes[0].org_name, "alex");
+            assert_eq!(s.sandboxes[2].account_id, "acc-sam");
+            assert_eq!(s.sandboxes[2].account_login.as_deref(), Some("sam"));
+            assert!(core.client_for_sandbox("m1").is_some());
+            assert!(core.client_for_sandbox("m2").is_some());
+        }
+
+        #[tokio::test]
+        async fn sign_in_api_key_validates_empty_and_unauthorized_and_adds_alongside_existing_accounts()
+         {
+            let server = MockServer::start().await;
+            mount_user(
+                &server,
+                "ibk_valid_2",
+                8,
+                "sam",
+                serde_json::json!({"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal"}),
+                serde_json::json!([
+                    {"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal", "personal": true, "allowedSpecs": []}
+                ]),
+                serde_json::json!([api_machine("m2", "sam-box", "org-b1", "running")]),
+                serde_json::json!([]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/me"))
+                .and(header("authorization", "Bearer ibk_bad"))
+                .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                    "error": {"code": "unauthenticated", "message": "Invalid token", "retryable": false}
+                })))
+                .mount(&server)
+                .await;
+
+            let store = Arc::new(MemoryAccountStore::with_accounts(vec![(
+                StoredAccountMeta {
+                    key: "acc-1".into(),
+                    auth_method: AuthMethod::Oauth,
+                    user_id: Some(7),
+                    login: Some("alex".into()),
+                },
+                StoredSecret::Tokens(tokens_of("iba_alex", 3600)),
+            )]));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                PathBuf::from("/nonexistent"),
+                store.clone(),
+                Arc::new(MemorySshStore::default()),
+                None,
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+
+            let err = core.sign_in_api_key("   ").await.unwrap_err();
+            assert_eq!(err.message, "Enter an API key");
+            assert_eq!(core.state().error.unwrap().message, "Enter an API key");
+
+            let err = core.sign_in_api_key("ibk_bad").await.unwrap_err();
+            assert_eq!(err.message, "Invalid API key. Check the key and try again.");
+            assert_eq!(core.state().accounts.len(), 1);
+
+            core.sign_in_api_key("  ibk_valid_2  ").await.unwrap();
+            let s = core.state();
+            assert_eq!(s.error, None);
+            assert_eq!(s.accounts.len(), 2);
+            assert_eq!(s.accounts[1].login.as_deref(), Some("sam"));
+            assert_eq!(s.accounts[1].auth_method, AuthMethod::ApiKey);
+            assert_eq!(s.selected_account_id, None, "resets to All Accounts on add");
+            assert_eq!(store.list().unwrap().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn duplicate_user_id_replaces_existing_slot_and_retires_old_session() {
+            let server = MockServer::start().await;
+            mount_user(
+                &server,
+                "ibk_alex_new",
+                7,
+                "alex",
+                serde_json::json!({"id": "org-a1", "name": "alex", "tier": "free", "kind": "personal"}),
+                serde_json::json!([]),
+                serde_json::json!([]),
+                serde_json::json!([]),
+            )
+            .await;
+            let store = Arc::new(MemoryAccountStore::with_accounts(vec![(
+                StoredAccountMeta {
+                    key: "acc-alex".into(),
+                    auth_method: AuthMethod::Oauth,
+                    user_id: Some(7),
+                    login: Some("alex".into()),
+                },
+                StoredSecret::Tokens(tokens_of("iba_old", 3600)),
+            )]));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                PathBuf::from("/nonexistent"),
+                store.clone(),
+                Arc::new(MemorySshStore::default()),
+                None,
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+            let old_session = core.lock().slots[0].session.clone().unwrap();
+
+            core.sign_in_api_key("ibk_alex_new").await.unwrap();
+            let s = core.state();
+            assert_eq!(s.accounts.len(), 1, "replaces duplicate userId in place");
+            assert_eq!(s.accounts[0].id, "acc-alex");
+            assert_eq!(s.accounts[0].auth_method, AuthMethod::ApiKey);
+            assert!(old_session.is_signed_out(), "old OAuth session was retired");
+            let metas = store.list().unwrap();
+            assert_eq!(metas.len(), 1);
+            assert_eq!(metas[0].auth_method, AuthMethod::ApiKey);
+        }
+
+        #[tokio::test]
+        async fn cancel_sign_in_aborts_pending_device_oauth_and_keeps_existing_accounts() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/auth/device"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "deviceCode": "dc-1",
+                    "userCode": "WAIT-9999",
+                    "verificationUri": "https://auth.example.test/device",
+                    "interval": 1,
+                    "expiresIn": 600
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/auth/device/token"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": {"code": "authorization_pending", "message": "pending", "retryable": true}
+                })))
+                .mount(&server)
+                .await;
+
+            let store = Arc::new(MemoryAccountStore::with_accounts(vec![(
+                StoredAccountMeta {
+                    key: "acc-alex".into(),
+                    auth_method: AuthMethod::ApiKey,
+                    user_id: Some(7),
+                    login: Some("alex".into()),
+                },
+                StoredSecret::ApiKey("ibk_alex".into()),
+            )]));
+            let opened = Arc::new(Mutex::new(Vec::new()));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                PathBuf::from("/nonexistent"),
+                store.clone(),
+                Arc::new(MemorySshStore::default()),
+                Some(opened.clone()),
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+
+            let flow = core.clone();
+            let task = tokio::spawn(async move { flow.sign_in(Provider::GitHub).await });
+            for _ in 0..100 {
+                if core.state().sign_in_code.as_deref() == Some("WAIT-9999") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(core.state().sign_in_code.as_deref(), Some("WAIT-9999"));
+            core.cancel_sign_in();
+            assert_eq!(task.await.unwrap(), Ok(()));
+            let s = core.state();
+            assert_eq!(s.sign_in_code, None);
+            assert_eq!(s.error, None);
+            assert!(s.signed_in);
+            assert_eq!(s.accounts.len(), 1);
+            assert_eq!(s.accounts[0].id, "acc-alex");
+        }
+
+        #[tokio::test]
+        async fn select_scope_and_explicit_create_target_route_to_chosen_account_and_org() {
+            let server = MockServer::start().await;
+            mount_user(
+                &server,
+                "ibk_alex",
+                7,
+                "alex",
+                serde_json::json!({"id": "org-a1", "name": "alex", "tier": "free", "kind": "personal"}),
+                serde_json::json!([
+                    {"id": "org-a1", "name": "alex", "tier": "free", "kind": "personal", "personal": true, "allowedSpecs": []},
+                    {"id": "org-a2", "name": "acme", "tier": "pro", "kind": "workspace", "personal": false, "allowedSpecs": [{"vcpus": 8, "memMiB": 16384}]}
+                ]),
+                serde_json::json!([
+                    api_machine("m1", "a1-box", "org-a1", "running"),
+                    api_machine("m2", "a2-box", "org-a2", "running")
+                ]),
+                serde_json::json!([]),
+            )
+            .await;
+            mount_user(
+                &server,
+                "ibk_sam",
+                8,
+                "sam",
+                serde_json::json!({"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal"}),
+                serde_json::json!([
+                    {"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal", "personal": true, "allowedSpecs": [{"vcpus": 4, "memMiB": 8192}]}
+                ]),
+                serde_json::json!([api_machine("m3", "sam-box", "org-b1", "running")]),
+                serde_json::json!([]),
+            )
+            .await;
+            let created_payload = Arc::new(Mutex::new(None::<(String, serde_json::Value)>));
+            let cap = created_payload.clone();
+            Mock::given(method("POST"))
+                .and(path("/v1/machines"))
+                .respond_with(move |req: &Request| {
+                    let auth = req
+                        .headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    *cap.lock().unwrap() = Some((auth, body));
+                    ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                        "id": "op1",
+                        "machineId": "m4",
+                        "type": "create",
+                        "state": "succeeded",
+                        "machine": api_machine("m4", "sam-new", "org-b1", "running")
+                    }))
+                })
+                .mount(&server)
+                .await;
+
+            let store = Arc::new(MemoryAccountStore::with_accounts(vec![
+                (
+                    StoredAccountMeta {
+                        key: "acc-alex".into(),
+                        auth_method: AuthMethod::ApiKey,
+                        user_id: Some(7),
+                        login: Some("alex".into()),
+                    },
+                    StoredSecret::ApiKey("ibk_alex".into()),
+                ),
+                (
+                    StoredAccountMeta {
+                        key: "acc-sam".into(),
+                        auth_method: AuthMethod::ApiKey,
+                        user_id: Some(8),
+                        login: Some("sam".into()),
+                    },
+                    StoredSecret::ApiKey("ibk_sam".into()),
+                ),
+            ]));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                PathBuf::from("/nonexistent"),
+                store.clone(),
+                Arc::new(MemorySshStore::default()),
+                None,
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+
+            core.select_scope(Some("acc-alex"), Some("org-a2")).unwrap();
+            let s = core.state();
+            assert_eq!(s.selected_account_id.as_deref(), Some("acc-alex"));
+            assert_eq!(s.org_id.as_deref(), Some("org-a2"));
+            assert_eq!(s.tier, "pro");
+            assert_eq!(
+                s.sandboxes
+                    .iter()
+                    .map(|v| v.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["m2"]
+            );
+
+            core.select_scope(Some("acc-alex"), None).unwrap();
+            let s = core.state();
+            assert_eq!(s.selected_account_id.as_deref(), Some("acc-alex"));
+            assert_eq!(s.org_id, None);
+            assert_eq!(
+                s.sandboxes
+                    .iter()
+                    .map(|v| v.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["m1", "m2"]
+            );
+
+            core.select_scope(None, None).unwrap();
+            let s = core.state();
+            assert_eq!(s.selected_account_id, None);
+            assert_eq!(
+                s.sandboxes
+                    .iter()
+                    .map(|v| v.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["m1", "m2", "m3"]
+            );
+
+            assert!(core.select_scope(None, Some("org-a2")).is_err());
+            assert!(core.select_scope(Some("missing"), None).is_err());
+
+            // In All Accounts mode, explicit create targets sam (acc-sam / org-b1).
+            core.select_scope(None, None).unwrap();
+            core.create_sandbox(CreateArgs {
+                name: "sam-new".into(),
+                snapshot_id: None,
+                vcpus: 4,
+                mem_mib: 8192,
+                auto_suspend_after_seconds: Some(1800),
+                ade: None,
+                account_id: Some("acc-sam".into()),
+                org_id: Some("org-b1".into()),
+            })
+            .await
+            .unwrap();
+            let (auth, body) = created_payload.lock().unwrap().clone().unwrap();
+            assert_eq!(auth, "Bearer ibk_sam");
+            assert_eq!(body["orgId"], "org-b1");
+        }
+
+        #[tokio::test]
+        async fn sign_out_account_removes_only_exclusive_ssh_and_leaves_other_accounts_intact() {
+            let server = MockServer::start().await;
+            mount_user(
+                &server,
+                "iba_alex",
+                7,
+                "alex",
+                serde_json::json!({"id": "org-a1", "name": "alex", "tier": "free", "kind": "personal"}),
+                serde_json::json!([]),
+                serde_json::json!([
+                    api_machine("m1", "only-alex", "org-a1", "running"),
+                    api_machine("m_shared", "shared", "org-a1", "running")
+                ]),
+                serde_json::json!([]),
+            )
+            .await;
+            mount_user(
+                &server,
+                "ibk_sam",
+                8,
+                "sam",
+                serde_json::json!({"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal"}),
+                serde_json::json!([]),
+                serde_json::json!([
+                    api_machine("m_shared", "shared", "org-b1", "running"),
+                    api_machine("m2", "only-sam", "org-b1", "running")
+                ]),
+                serde_json::json!([]),
+            )
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/auth/logout"))
+                .and(header("authorization", "Bearer iba_alex"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let home = tempfile::tempdir().unwrap();
+            let ssh = Arc::new(MemorySshStore::default());
+            for mid in ["m1", "m_shared", "m2"] {
+                ssh.save(mid, Kind::Ordinary, &ssh_token()).unwrap();
+                ssh.save(mid, Kind::Background, &ssh_token()).unwrap();
+            }
+            ssh_config::write_host(home.path(), "m1", "only-alex", &ssh_token(), Some(7)).unwrap();
+            ssh_config::write_host(home.path(), "m_shared", "shared", &ssh_token(), Some(8))
+                .unwrap();
+            ssh_config::write_host(home.path(), "m2", "only-sam", &ssh_token(), Some(8)).unwrap();
+
+            let store = Arc::new(MemoryAccountStore::with_accounts(vec![
+                (
+                    StoredAccountMeta {
+                        key: "acc-alex".into(),
+                        auth_method: AuthMethod::Oauth,
+                        user_id: Some(7),
+                        login: Some("alex".into()),
+                    },
+                    StoredSecret::Tokens(tokens_of("iba_alex", 3600)),
+                ),
+                (
+                    StoredAccountMeta {
+                        key: "acc-sam".into(),
+                        auth_method: AuthMethod::ApiKey,
+                        user_id: Some(8),
+                        login: Some("sam".into()),
+                    },
+                    StoredSecret::ApiKey("ibk_sam".into()),
+                ),
+            ]));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                home.path().to_path_buf(),
+                store.clone(),
+                ssh.clone(),
+                None,
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+
+            core.sign_out_account("acc-alex").await.unwrap();
+            assert_eq!(ssh.load("m1", Kind::Ordinary).unwrap(), None);
+            assert_eq!(ssh.load("m1", Kind::Background).unwrap(), None);
+            assert!(ssh.load("m_shared", Kind::Ordinary).unwrap().is_some());
+            assert!(ssh.load("m_shared", Kind::Background).unwrap().is_some());
+            assert!(ssh.load("m2", Kind::Ordinary).unwrap().is_some());
+            assert!(ssh.load("m2", Kind::Background).unwrap().is_some());
+            let hosts = std::fs::read_to_string(ssh_config::hosts_path(home.path())).unwrap();
+            assert!(!hosts.contains("instabox-sandbox m1"), "{hosts}");
+            assert!(hosts.contains("instabox-sandbox m_shared"), "{hosts}");
+            assert!(hosts.contains("instabox-sandbox m2"), "{hosts}");
+            let s = core.state();
+            assert!(s.signed_in);
+            assert_eq!(s.accounts.len(), 1);
+            assert_eq!(s.accounts[0].id, "acc-sam");
+            assert_eq!(store.list().unwrap().len(), 1);
+
+            // Last account sign-out delegates to full sign_out.
+            core.sign_out_account("acc-sam").await.unwrap();
+            let s = core.state();
+            assert!(!s.signed_in);
+            assert!(s.accounts.is_empty());
+            assert_eq!(store.list().unwrap(), vec![]);
+            assert_eq!(ssh.load("m_shared", Kind::Ordinary).unwrap(), None);
+            assert_eq!(ssh.load("m2", Kind::Ordinary).unwrap(), None);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        #[tokio::test]
+        async fn refresh_401_expires_only_the_failed_oauth_account_when_other_accounts_exist() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/auth/refresh"))
+                .respond_with(ResponseTemplate::new(401))
+                .mount(&server)
+                .await;
+            mount_user(
+                &server,
+                "ibk_sam",
+                8,
+                "sam",
+                serde_json::json!({"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal"}),
+                serde_json::json!([]),
+                serde_json::json!([api_machine("m2", "sam-box", "org-b1", "running")]),
+                serde_json::json!([]),
+            )
+            .await;
+
+            let store = Arc::new(MemoryAccountStore::with_accounts(vec![
+                (
+                    StoredAccountMeta {
+                        key: "acc-alex".into(),
+                        auth_method: AuthMethod::Oauth,
+                        user_id: Some(7),
+                        login: Some("alex".into()),
+                    },
+                    // Near-expiry triggers refresh on first request -> 401.
+                    StoredSecret::Tokens(tokens_of("iba_expiring", 5)),
+                ),
+                (
+                    StoredAccountMeta {
+                        key: "acc-sam".into(),
+                        auth_method: AuthMethod::ApiKey,
+                        user_id: Some(8),
+                        login: Some("sam".into()),
+                    },
+                    StoredSecret::ApiKey("ibk_sam".into()),
+                ),
+            ]));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                PathBuf::from("/nonexistent"),
+                store.clone(),
+                Arc::new(MemorySshStore::default()),
+                None,
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+
+            for _ in 0..100 {
+                let s = core.state();
+                if s.accounts.first().is_some_and(|a| a.expired) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let s = core.state();
+            assert!(s.signed_in, "other account stays signed in");
+            assert_eq!(s.accounts.len(), 2);
+            assert!(s.accounts[0].expired);
+            assert!(!s.accounts[1].expired);
+            assert_eq!(
+                s.sandboxes
+                    .iter()
+                    .map(|v| v.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["m2"]
+            );
+            assert!(core.select_scope(Some("acc-alex"), None).is_err());
+        }
+
+        #[tokio::test]
+        async fn legacy_keychain_migration_loads_through_start_with_accounts_and_backfills_meta() {
+            let server = MockServer::start().await;
+            mount_user(
+                &server,
+                "iba_legacy",
+                7,
+                "alex",
+                serde_json::json!({"id": "org-a1", "name": "alex", "tier": "free", "kind": "personal"}),
+                serde_json::json!([]),
+                serde_json::json!([api_machine("m1", "legacy-box", "org-a1", "running")]),
+                serde_json::json!([]),
+            )
+            .await;
+
+            let store = Arc::new(MemoryAccountStore::with_legacy(tokens_of(
+                "iba_legacy",
+                3600,
+            )));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                PathBuf::from("/nonexistent"),
+                store.clone(),
+                Arc::new(MemorySshStore::default()),
+                None,
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+
+            let s = core.state();
+            assert!(s.signed_in);
+            assert_eq!(s.accounts.len(), 1);
+            assert_eq!(s.accounts[0].login.as_deref(), Some("alex"));
+            assert_eq!(s.sandboxes.len(), 1);
+            let metas = store.list().unwrap();
+            assert_eq!(metas.len(), 1);
+            assert_eq!(metas[0].user_id, Some(7));
+            assert_eq!(metas[0].login.as_deref(), Some("alex"));
+            assert_eq!(metas[0].auth_method, AuthMethod::Oauth);
+        }
+
+        #[tokio::test]
+        async fn add_mcp_prefers_oauth_account_over_api_key_account() {
+            let server = MockServer::start().await;
+            mount_user(
+                &server,
+                "ibk_sam",
+                8,
+                "sam",
+                serde_json::json!({"id": "org-b1", "name": "sam", "tier": "pro", "kind": "personal"}),
+                serde_json::json!([]),
+                serde_json::json!([]),
+                serde_json::json!([]),
+            )
+            .await;
+            mount_user(
+                &server,
+                "iba_alex",
+                7,
+                "alex",
+                serde_json::json!({"id": "org-a1", "name": "alex", "tier": "free", "kind": "personal"}),
+                serde_json::json!([]),
+                serde_json::json!([]),
+                serde_json::json!([]),
+            )
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/keys"))
+                .and(header("authorization", "Bearer iba_alex"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "key": "ibk_mcp_created"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let home = tempfile::tempdir().unwrap();
+            let store = Arc::new(MemoryAccountStore::with_accounts(vec![
+                (
+                    StoredAccountMeta {
+                        key: "acc-sam".into(),
+                        auth_method: AuthMethod::ApiKey,
+                        user_id: Some(8),
+                        login: Some("sam".into()),
+                    },
+                    StoredSecret::ApiKey("ibk_sam".into()),
+                ),
+                (
+                    StoredAccountMeta {
+                        key: "acc-alex".into(),
+                        auth_method: AuthMethod::Oauth,
+                        user_id: Some(7),
+                        login: Some("alex".into()),
+                    },
+                    StoredSecret::Tokens(tokens_of("iba_alex", 3600)),
+                ),
+            ]));
+            let base = Url::parse(&server.uri()).unwrap();
+            let core = multi_core(
+                base.clone(),
+                home.path().to_path_buf(),
+                store.clone(),
+                Arc::new(MemorySshStore::default()),
+                None,
+            );
+            let s_copy = store.clone();
+            let b_copy = base.clone();
+            core.start_with_accounts(
+                move || auth::load_accounts_from(&b_copy, None, s_copy),
+                |_| None,
+            )
+            .await;
+            // Even when API key account is selected, add_mcp routes through the OAuth slot.
+            core.select_scope(Some("acc-sam"), None).unwrap();
+            core.add_mcp(McpClient::Codex).await.unwrap();
+            let codex_cfg =
+                std::fs::read_to_string(home.path().join(".codex").join("config.toml")).unwrap();
+            assert!(codex_cfg.contains("ibk_mcp_created"), "{codex_cfg}");
         }
     }
 }

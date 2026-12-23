@@ -519,6 +519,10 @@ mod tests {
             update_pending: false,
             desktop_behind: false,
             role: None,
+            account_id: String::new(),
+            account_login: None,
+            org_id: String::new(),
+            org_name: String::new(),
         }
     }
 

@@ -3,18 +3,155 @@
   "starting": false,
   "login": "alex",
   "signInCode": null,
+  "accounts": [
+    {
+      "id": "acc-1",
+      "login": "alex",
+      "authMethod": "oauth",
+      "expired": false,
+      "orgs": [
+        {
+          "id": "org-me",
+          "name": "org-me",
+          "tier": "free",
+          "personal": true,
+          "sizes": [
+            {
+              "vcpus": 2,
+              "memMiB": 4096,
+              "label": "2 vCPU / 4 GB"
+            },
+            {
+              "vcpus": 4,
+              "memMiB": 8192,
+              "label": "4 vCPU / 8 GB"
+            }
+          ],
+          "sleepChoices": [
+            {
+              "seconds": 1800,
+              "label": "After 30 min"
+            }
+          ],
+          "snapshots": [
+            {
+              "id": "s1",
+              "name": "snap-s1"
+            }
+          ],
+          "orbsAllowed": false
+        },
+        {
+          "id": "org-team",
+          "name": "org-team",
+          "tier": "pro",
+          "personal": false,
+          "sizes": [
+            {
+              "vcpus": 8,
+              "memMiB": 16384,
+              "label": "8 vCPU / 16 GB"
+            }
+          ],
+          "sleepChoices": [
+            {
+              "seconds": 300,
+              "label": "After 5 min"
+            },
+            {
+              "seconds": 900,
+              "label": "After 15 min"
+            },
+            {
+              "seconds": 1800,
+              "label": "After 30 min"
+            }
+          ],
+          "snapshots": [
+            {
+              "id": "s1",
+              "name": "snap-s1"
+            },
+            {
+              "id": "s4",
+              "name": "snap-s4"
+            }
+          ],
+          "orbsAllowed": false
+        }
+      ]
+    }
+  ],
+  "selectedAccountId": "acc-1",
   "orgs": [
     {
       "id": "org-me",
       "name": "org-me",
       "tier": "free",
-      "personal": true
+      "personal": true,
+      "sizes": [
+        {
+          "vcpus": 2,
+          "memMiB": 4096,
+          "label": "2 vCPU / 4 GB"
+        },
+        {
+          "vcpus": 4,
+          "memMiB": 8192,
+          "label": "4 vCPU / 8 GB"
+        }
+      ],
+      "sleepChoices": [
+        {
+          "seconds": 1800,
+          "label": "After 30 min"
+        }
+      ],
+      "snapshots": [
+        {
+          "id": "s1",
+          "name": "snap-s1"
+        }
+      ],
+      "orbsAllowed": false
     },
     {
       "id": "org-team",
       "name": "org-team",
       "tier": "pro",
-      "personal": false
+      "personal": false,
+      "sizes": [
+        {
+          "vcpus": 8,
+          "memMiB": 16384,
+          "label": "8 vCPU / 16 GB"
+        }
+      ],
+      "sleepChoices": [
+        {
+          "seconds": 300,
+          "label": "After 5 min"
+        },
+        {
+          "seconds": 900,
+          "label": "After 15 min"
+        },
+        {
+          "seconds": 1800,
+          "label": "After 30 min"
+        }
+      ],
+      "snapshots": [
+        {
+          "id": "s1",
+          "name": "snap-s1"
+        },
+        {
+          "id": "s4",
+          "name": "snap-s4"
+        }
+      ],
+      "orbsAllowed": false
     }
   ],
   "orgId": "org-me",
@@ -64,7 +201,11 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "accountId": "acc-1",
+      "accountLogin": "alex",
+      "orgId": "org-me",
+      "orgName": "org-me"
     },
     {
       "id": "e",
@@ -83,7 +224,11 @@
       "cooldownMinutes": null,
       "updatePending": true,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "accountId": "acc-1",
+      "accountLogin": "alex",
+      "orgId": "org-me",
+      "orgName": "org-me"
     },
     {
       "id": "f",
@@ -102,7 +247,11 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": false,
-      "role": null
+      "role": null,
+      "accountId": "acc-1",
+      "accountLogin": "alex",
+      "orgId": "org-me",
+      "orgName": "org-me"
     },
     {
       "id": "g",
@@ -121,7 +270,11 @@
       "cooldownMinutes": null,
       "updatePending": false,
       "desktopBehind": true,
-      "role": null
+      "role": null,
+      "accountId": "acc-1",
+      "accountLogin": "alex",
+      "orgId": "org-me",
+      "orgName": "org-me"
     }
   ],
   "sizes": [

@@ -21,7 +21,12 @@ export const onState = (cb: (s: AppState) => void) =>
   isBrowserPreview ? preview().then((p) => p.onPreviewState(cb)) : listen<AppState>("state", (e) => cb(e.payload));
 
 export const signIn = (provider: "github" | "google") => invoke<void>("sign_in", { provider });
+export const signInApiKey = (key: string) => invoke<void>("sign_in_api_key", { key });
+export const cancelSignIn = () => invoke<void>("cancel_sign_in");
+export const signOutAccount = (id: string) => invoke<void>("sign_out_account", { id });
 export const signOut = () => invoke<void>("sign_out");
+export const selectScope = (accountId: string | null, orgId: string | null) =>
+  invoke<void>("select_scope", { accountId, orgId });
 export const switchOrg = (orgId: string) => invoke<void>("switch_org", { orgId });
 export const createSandbox = (a: {
   name: string;
@@ -31,6 +36,8 @@ export const createSandbox = (a: {
   autoSuspendAfterSeconds?: number;
   /** The ADE to set up; none: a plain sandbox. */
   ade?: AdeId;
+  accountId?: string;
+  orgId?: string;
 }) => invoke<void>("create_sandbox", a);
 /** Sets the ADE up on the sandbox, then opens it. What the user does next in the ADE, if anything, goes in state.nextSteps. */
 export const connectSandbox = (id: string, ade: AdeId) => invoke<void>("connect_sandbox", { id, ade });

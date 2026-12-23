@@ -42,6 +42,8 @@ pub enum Kind {
 pub trait SshTokenStore: Send + Sync {
     fn load(&self, id: &str, kind: Kind) -> std::result::Result<Option<SshToken>, String>;
     fn save(&self, id: &str, kind: Kind, token: &SshToken) -> std::result::Result<(), String>;
+    /// Forgets the stored tokens (both kinds) for the given sandbox ids.
+    fn remove_tokens(&self, ids: &[String]) -> std::result::Result<(), String>;
     /// Forgets every stored token of both kinds (sign-out). Succeeds when there is none.
     fn clear_all(&self) -> std::result::Result<(), String>;
 }
@@ -54,6 +56,9 @@ impl<S: SshTokenStore + ?Sized> SshTokenStore for &S {
     }
     fn save(&self, id: &str, kind: Kind, token: &SshToken) -> std::result::Result<(), String> {
         (**self).save(id, kind, token)
+    }
+    fn remove_tokens(&self, ids: &[String]) -> std::result::Result<(), String> {
+        (**self).remove_tokens(ids)
     }
     fn clear_all(&self) -> std::result::Result<(), String> {
         (**self).clear_all()
@@ -117,6 +122,43 @@ impl SshTokenStore for KeyringSshStore {
             .map_err(|e| e.to_string())
     }
 
+    fn remove_tokens(&self, ids: &[String]) -> std::result::Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _g = SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first_err: Option<String> = None;
+        for kind in [Kind::Ordinary, Kind::Background] {
+            let res: std::result::Result<(), String> = (|| {
+                let mut all = Self::read(kind)?;
+                let before = all.len();
+                for id in ids {
+                    all.remove(id);
+                }
+                if all.len() == before {
+                    return Ok(());
+                }
+                if all.is_empty() {
+                    Self::delete(kind)
+                } else {
+                    let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+                    Self::entry(kind)?
+                        .set_password(&json)
+                        .map_err(|e| e.to_string())
+                }
+            })();
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// Removes both entries, the second also when the first fails, and answers the first
     /// failure.
     fn clear_all(&self) -> std::result::Result<(), String> {
@@ -140,6 +182,14 @@ impl SshTokenStore for MemorySshStore {
             .lock()
             .unwrap()
             .insert((kind, id.to_string()), token.clone());
+        Ok(())
+    }
+    fn remove_tokens(&self, ids: &[String]) -> std::result::Result<(), String> {
+        let mut map = self.0.lock().unwrap();
+        for id in ids {
+            map.remove(&(Kind::Ordinary, id.clone()));
+            map.remove(&(Kind::Background, id.clone()));
+        }
         Ok(())
     }
     fn clear_all(&self) -> std::result::Result<(), String> {
@@ -1272,5 +1322,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, old, "the old token stays the ordinary one");
+    }
+
+    #[test]
+    fn remove_tokens_removes_only_given_sandboxes() {
+        let store = MemorySshStore::default();
+        store
+            .save("m1", Kind::Ordinary, &tok("ibssh_1", Duration::days(1)))
+            .unwrap();
+        store
+            .save("m1", Kind::Background, &tok("ibssh_1b", Duration::days(1)))
+            .unwrap();
+        store
+            .save("m2", Kind::Ordinary, &tok("ibssh_2", Duration::days(1)))
+            .unwrap();
+        store.remove_tokens(&["m1".into()]).unwrap();
+        assert!(store.load("m1", Kind::Ordinary).unwrap().is_none());
+        assert!(store.load("m1", Kind::Background).unwrap().is_none());
+        assert_eq!(
+            store.load("m2", Kind::Ordinary).unwrap().unwrap().token,
+            "ibssh_2"
+        );
     }
 }

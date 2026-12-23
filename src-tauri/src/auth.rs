@@ -1,5 +1,7 @@
 //! Device sign-in, token refresh and token storage.
 
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +16,9 @@ use url::Url;
 use crate::api::{self, ApiErrorBody, Credentials, DeviceStart, Tokens};
 
 const KEYCHAIN_ACCOUNT: &str = "tokens";
+const ACCOUNTS_INDEX: &str = "accounts-index";
+const ACCOUNT_SECRET_PREFIX: &str = "account-secret-";
+static ACCOUNTS_LOCK: StdMutex<()> = StdMutex::new(());
 const REFRESH_MARGIN_SECS: i64 = 60;
 const SLOW_DOWN_SECS: u64 = 5;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -130,6 +135,458 @@ impl TokenStore for MemoryStore {
         *self.0.lock().unwrap() = None;
         Ok(())
     }
+}
+
+/// How an account authenticates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AuthMethod {
+    Oauth,
+    ApiKey,
+}
+
+/// Persisted metadata for one signed-in account slot. Secrets live separately under
+/// `account-secret-<key>` so each keychain entry stays well within platform limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAccountMeta {
+    pub key: String,
+    pub auth_method: AuthMethod,
+    pub user_id: Option<i64>,
+    pub login: Option<String>,
+}
+
+/// Secret material for one persisted account slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "camelCase")]
+pub enum StoredSecret {
+    Tokens(Tokens),
+    ApiKey(String),
+}
+
+/// Persistence for multiple signed-in accounts (metadata index + per-account secrets).
+pub trait AccountStore: Send + Sync {
+    fn list(&self) -> std::result::Result<Vec<StoredAccountMeta>, String>;
+    fn load_secret(&self, key: &str) -> std::result::Result<Option<StoredSecret>, String>;
+    fn save_account(
+        &self,
+        meta: &StoredAccountMeta,
+        secret: &StoredSecret,
+    ) -> std::result::Result<(), String>;
+    fn save_secret(&self, key: &str, secret: &StoredSecret) -> std::result::Result<(), String>;
+    fn update_meta(&self, meta: &StoredAccountMeta) -> std::result::Result<(), String>;
+    fn remove(&self, key: &str) -> std::result::Result<(), String>;
+    fn clear_all(&self) -> std::result::Result<(), String>;
+}
+
+/// OS keychain store for multiple accounts, transparently migrating any legacy single-account
+/// `"tokens"` entry on first `list()`.
+pub struct KeyringAccountStore;
+
+fn secret_account(key: &str) -> String {
+    format!("{ACCOUNT_SECRET_PREFIX}{key}")
+}
+
+fn load_or_migrate_index(
+    read_index: impl FnOnce() -> std::result::Result<Option<Vec<StoredAccountMeta>>, String>,
+    write_secret: impl FnOnce(&str, &StoredSecret) -> std::result::Result<(), String>,
+    write_index: impl FnOnce(&[StoredAccountMeta]) -> std::result::Result<(), String>,
+    read_legacy: impl FnOnce() -> std::result::Result<Option<Tokens>, String>,
+    clear_legacy: impl FnOnce() -> std::result::Result<(), String>,
+) -> std::result::Result<Vec<StoredAccountMeta>, String> {
+    if let Some(index) = read_index()? {
+        return Ok(index);
+    }
+    let Some(tokens) = read_legacy()? else {
+        return Ok(Vec::new());
+    };
+    let meta = StoredAccountMeta {
+        key: uuid::Uuid::new_v4().to_string(),
+        auth_method: AuthMethod::Oauth,
+        user_id: None,
+        login: None,
+    };
+    write_secret(&meta.key, &StoredSecret::Tokens(tokens))?;
+    let list = vec![meta];
+    write_index(&list)?;
+    // Delete legacy only after the new secret + index are durably saved.
+    let _ = clear_legacy();
+    Ok(list)
+}
+
+impl KeyringAccountStore {
+    fn entry(account: &str) -> std::result::Result<keyring::Entry, String> {
+        keyring::Entry::new(crate::keychain_service(), account).map_err(|e| e.to_string())
+    }
+
+    fn read_index_raw() -> std::result::Result<Option<Vec<StoredAccountMeta>>, String> {
+        match Self::entry(ACCOUNTS_INDEX)?.get_password() {
+            Ok(json) => Ok(serde_json::from_str(&json).ok()),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn write_index(list: &[StoredAccountMeta]) -> std::result::Result<(), String> {
+        let json = serde_json::to_string(list).map_err(|e| e.to_string())?;
+        Self::entry(ACCOUNTS_INDEX)?
+            .set_password(&json)
+            .map_err(|e| e.to_string())
+    }
+
+    fn write_secret_raw(key: &str, secret: &StoredSecret) -> std::result::Result<(), String> {
+        let json = serde_json::to_string(secret).map_err(|e| e.to_string())?;
+        Self::entry(&secret_account(key))?
+            .set_password(&json)
+            .map_err(|e| e.to_string())
+    }
+
+    fn delete_entry(account: &str) -> std::result::Result<(), String> {
+        match Self::entry(account)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+impl AccountStore for KeyringAccountStore {
+    fn list(&self) -> std::result::Result<Vec<StoredAccountMeta>, String> {
+        let _g = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_or_migrate_index(
+            Self::read_index_raw,
+            Self::write_secret_raw,
+            Self::write_index,
+            || KeyringStore.load(),
+            || KeyringStore.clear(),
+        )
+    }
+
+    fn load_secret(&self, key: &str) -> std::result::Result<Option<StoredSecret>, String> {
+        let _g = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match Self::entry(&secret_account(key))?.get_password() {
+            Ok(json) => Ok(serde_json::from_str(&json).ok()),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn save_account(
+        &self,
+        meta: &StoredAccountMeta,
+        secret: &StoredSecret,
+    ) -> std::result::Result<(), String> {
+        let _g = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_secret_raw(&meta.key, secret)?;
+        let mut list = Self::read_index_raw()?.unwrap_or_default();
+        if let Some(existing) = list.iter_mut().find(|m| m.key == meta.key) {
+            *existing = meta.clone();
+        } else {
+            list.push(meta.clone());
+        }
+        Self::write_index(&list)
+    }
+
+    fn save_secret(&self, key: &str, secret: &StoredSecret) -> std::result::Result<(), String> {
+        let _g = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_secret_raw(key, secret)
+    }
+
+    fn update_meta(&self, meta: &StoredAccountMeta) -> std::result::Result<(), String> {
+        let _g = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut list) = Self::read_index_raw()? else {
+            return Ok(());
+        };
+        if let Some(existing) = list.iter_mut().find(|m| m.key == meta.key) {
+            if existing == meta {
+                return Ok(());
+            }
+            *existing = meta.clone();
+            Self::write_index(&list)?;
+        }
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> std::result::Result<(), String> {
+        let _g = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = Self::read_index_raw()?.unwrap_or_default();
+        let before = list.len();
+        list.retain(|m| m.key != key);
+        if list.len() != before {
+            Self::write_index(&list)?;
+        }
+        Self::delete_entry(&secret_account(key))
+    }
+
+    fn clear_all(&self) -> std::result::Result<(), String> {
+        let _g = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let list = Self::read_index_raw()?.unwrap_or_default();
+        let mut first_err: Option<String> = None;
+        for meta in &list {
+            if let Err(e) = Self::delete_entry(&secret_account(&meta.key))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        if let Err(e) = Self::delete_entry(ACCOUNTS_INDEX)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+        if let Err(e) = KeyringStore.clear()
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// In-memory multi-account store, for tests.
+#[derive(Default)]
+pub struct MemoryAccountStore {
+    state: StdMutex<MemoryAccountsState>,
+}
+
+#[derive(Default)]
+struct MemoryAccountsState {
+    index: Option<Vec<StoredAccountMeta>>,
+    secrets: HashMap<String, StoredSecret>,
+    legacy: Option<Tokens>,
+}
+
+impl MemoryAccountStore {
+    pub fn with_tokens(tokens: Tokens) -> Self {
+        let meta = StoredAccountMeta {
+            key: "acc-1".into(),
+            auth_method: AuthMethod::Oauth,
+            user_id: None,
+            login: None,
+        };
+        Self::with_accounts(vec![(meta, StoredSecret::Tokens(tokens))])
+    }
+
+    pub fn with_legacy(tokens: Tokens) -> Self {
+        Self {
+            state: StdMutex::new(MemoryAccountsState {
+                index: None,
+                secrets: HashMap::new(),
+                legacy: Some(tokens),
+            }),
+        }
+    }
+
+    pub fn with_accounts(entries: Vec<(StoredAccountMeta, StoredSecret)>) -> Self {
+        let mut index = Vec::with_capacity(entries.len());
+        let mut secrets = HashMap::with_capacity(entries.len());
+        for (meta, secret) in entries {
+            secrets.insert(meta.key.clone(), secret);
+            index.push(meta);
+        }
+        Self {
+            state: StdMutex::new(MemoryAccountsState {
+                index: Some(index),
+                secrets,
+                legacy: None,
+            }),
+        }
+    }
+}
+
+impl AccountStore for MemoryAccountStore {
+    fn list(&self) -> std::result::Result<Vec<StoredAccountMeta>, String> {
+        let mut g = self.state.lock().unwrap();
+        let mut pending_secret: Option<(String, StoredSecret)> = None;
+        let mut pending_index: Option<Vec<StoredAccountMeta>> = None;
+        let mut clear_legacy = false;
+        let result = load_or_migrate_index(
+            || Ok(g.index.clone()),
+            |k, s| {
+                pending_secret = Some((k.to_string(), s.clone()));
+                Ok(())
+            },
+            |idx| {
+                pending_index = Some(idx.to_vec());
+                Ok(())
+            },
+            || Ok(g.legacy.clone()),
+            || {
+                clear_legacy = true;
+                Ok(())
+            },
+        )?;
+        if let Some((k, s)) = pending_secret {
+            g.secrets.insert(k, s);
+        }
+        if let Some(idx) = pending_index {
+            g.index = Some(idx);
+        }
+        if clear_legacy {
+            g.legacy = None;
+        }
+        Ok(result)
+    }
+
+    fn load_secret(&self, key: &str) -> std::result::Result<Option<StoredSecret>, String> {
+        Ok(self.state.lock().unwrap().secrets.get(key).cloned())
+    }
+
+    fn save_account(
+        &self,
+        meta: &StoredAccountMeta,
+        secret: &StoredSecret,
+    ) -> std::result::Result<(), String> {
+        let mut g = self.state.lock().unwrap();
+        g.secrets.insert(meta.key.clone(), secret.clone());
+        let list = g.index.get_or_insert_with(Vec::new);
+        if let Some(existing) = list.iter_mut().find(|m| m.key == meta.key) {
+            *existing = meta.clone();
+        } else {
+            list.push(meta.clone());
+        }
+        Ok(())
+    }
+
+    fn save_secret(&self, key: &str, secret: &StoredSecret) -> std::result::Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .secrets
+            .insert(key.to_string(), secret.clone());
+        Ok(())
+    }
+
+    fn update_meta(&self, meta: &StoredAccountMeta) -> std::result::Result<(), String> {
+        let mut g = self.state.lock().unwrap();
+        if let Some(list) = &mut g.index
+            && let Some(existing) = list.iter_mut().find(|m| m.key == meta.key)
+        {
+            *existing = meta.clone();
+        }
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> std::result::Result<(), String> {
+        let mut g = self.state.lock().unwrap();
+        let list = g.index.get_or_insert_with(Vec::new);
+        list.retain(|m| m.key != key);
+        g.secrets.remove(key);
+        Ok(())
+    }
+
+    fn clear_all(&self) -> std::result::Result<(), String> {
+        let mut g = self.state.lock().unwrap();
+        g.index = None;
+        g.secrets.clear();
+        g.legacy = None;
+        Ok(())
+    }
+}
+
+/// Adapts one account slot inside an `AccountStore` to `TokenStore`, so refresh rotation saves
+/// back to that slot alone and never touches other accounts or legacy entries.
+pub struct SlotTokenStore {
+    store: Arc<dyn AccountStore>,
+    key: String,
+}
+
+impl SlotTokenStore {
+    pub fn new(store: Arc<dyn AccountStore>, key: String) -> Self {
+        Self { store, key }
+    }
+}
+
+impl TokenStore for SlotTokenStore {
+    fn load(&self) -> std::result::Result<Option<Tokens>, String> {
+        match self.store.load_secret(&self.key)? {
+            Some(StoredSecret::Tokens(t)) => Ok(Some(t)),
+            _ => Ok(None),
+        }
+    }
+
+    fn save(&self, tokens: &Tokens) -> std::result::Result<(), String> {
+        self.store
+            .save_secret(&self.key, &StoredSecret::Tokens(tokens.clone()))
+    }
+
+    fn clear(&self) -> std::result::Result<(), String> {
+        self.store.remove(&self.key)
+    }
+}
+
+/// A `TokenStore` that stores nothing, used when polling a device sign-in before assigning it
+/// to a persisted slot (or updating an existing slot for the same `user_id`).
+pub struct NoopStore;
+
+impl TokenStore for NoopStore {
+    fn load(&self) -> std::result::Result<Option<Tokens>, String> {
+        Ok(None)
+    }
+    fn save(&self, _: &Tokens) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn clear(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+/// An account loaded on launch from `AccountStore` or `INSTABOX_API_KEY`.
+pub struct LoadedAccount {
+    pub meta: StoredAccountMeta,
+    pub session: Session,
+    pub persisted: bool,
+}
+
+/// Loads all saved accounts (or a single ephemeral `INSTABOX_API_KEY` session when set).
+pub fn load_accounts(base: &Url) -> Vec<LoadedAccount> {
+    let key = std::env::var("INSTABOX_API_KEY").ok();
+    load_accounts_from(base, key, Arc::new(KeyringAccountStore))
+}
+
+pub fn load_accounts_from(
+    base: &Url,
+    env_api_key: Option<String>,
+    store: Arc<dyn AccountStore>,
+) -> Vec<LoadedAccount> {
+    if let Some(key) = env_api_key.filter(|k| !k.is_empty()) {
+        return vec![LoadedAccount {
+            meta: StoredAccountMeta {
+                key: "env-api-key".to_string(),
+                auth_method: AuthMethod::ApiKey,
+                user_id: None,
+                login: None,
+            },
+            session: Session::from_api_key(key),
+            persisted: false,
+        }];
+    }
+    let Ok(metas) = store.list() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let Ok(Some(secret)) = store.load_secret(&meta.key) else {
+            continue;
+        };
+        let session = match secret {
+            StoredSecret::Tokens(tokens) => Session::from_tokens(
+                base.clone(),
+                http_client(),
+                Arc::new(SlotTokenStore::new(store.clone(), meta.key.clone())),
+                tokens,
+            ),
+            StoredSecret::ApiKey(key) => Session::from_api_key(key),
+        };
+        out.push(LoadedAccount {
+            meta,
+            session,
+            persisted: true,
+        });
+    }
+    out
 }
 
 struct Stored {
@@ -262,6 +719,11 @@ pub async fn poll(base: &Url, start: &DeviceStart) -> Result<Session> {
     poll_with(base, start, Arc::new(KeyringStore), tokio::time::sleep).await
 }
 
+/// Polls until the user approves without binding a backing keychain entry yet.
+pub async fn poll_ephemeral(base: &Url, start: &DeviceStart) -> Result<Session> {
+    poll_with(base, start, Arc::new(NoopStore), tokio::time::sleep).await
+}
+
 /// `poll` with an injected store and sleep function. `store` is where the session saves.
 pub async fn poll_with<S, Fut>(
     base: &Url,
@@ -318,6 +780,45 @@ impl Session {
                 ended: watch::channel(false).0,
                 save_error: StdMutex::new(None),
             })),
+        }
+    }
+
+    /// Builds a session backed by a user-supplied API key.
+    pub fn from_api_key(key: String) -> Self {
+        Session {
+            kind: Kind::ApiKey(key),
+        }
+    }
+
+    pub fn is_api_key(&self) -> bool {
+        matches!(self.kind, Kind::ApiKey(_))
+    }
+
+    pub fn auth_method(&self) -> AuthMethod {
+        match self.kind {
+            Kind::ApiKey(_) => AuthMethod::ApiKey,
+            Kind::Tokens(_) => AuthMethod::Oauth,
+        }
+    }
+
+    /// Rebinds a token session to a slot store before persisting it.
+    pub fn with_store(self, store: Arc<dyn TokenStore>) -> Self {
+        match self.kind {
+            Kind::ApiKey(k) => Session {
+                kind: Kind::ApiKey(k),
+            },
+            Kind::Tokens(s) => {
+                let s = *s;
+                Session::from_tokens(s.base, s.http, store, s.tokens.into_inner())
+            }
+        }
+    }
+
+    /// Extracts the underlying credentials for persistence in an `AccountStore`.
+    pub async fn to_stored_secret(&self) -> Option<StoredSecret> {
+        match &self.kind {
+            Kind::ApiKey(k) => Some(StoredSecret::ApiKey(k.clone())),
+            Kind::Tokens(s) => Some(StoredSecret::Tokens(s.tokens.lock().await.clone())),
         }
     }
 
@@ -1007,5 +1508,88 @@ mod tests {
         let err = call.await.unwrap().unwrap_err();
         assert_eq!(err.code, "unauthenticated");
         // Dropping the server checks the request was sent once, never retried.
+    }
+
+    #[test]
+    fn legacy_tokens_migrate_into_multi_account_store_once() {
+        let legacy = tokens("iba_leg", "ibr_leg", 3600);
+        let store = Arc::new(MemoryAccountStore::with_legacy(legacy.clone()));
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].auth_method, AuthMethod::Oauth);
+        let key = listed[0].key.clone();
+        assert_eq!(
+            store.load_secret(&key).unwrap(),
+            Some(StoredSecret::Tokens(legacy))
+        );
+        // Removing that migrated slot keeps the empty index rather than resurrecting legacy.
+        store.remove(&key).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.load_secret(&key).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn memory_account_store_supports_multiple_accounts_and_token_rotation() {
+        let server = MockServer::start().await;
+        let rotated = tokens("iba_rotated", "ibr_rotated", 3600);
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(tokens_json(&rotated)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let base = Url::parse(&server.uri()).unwrap();
+        let store = Arc::new(MemoryAccountStore::default());
+        let meta1 = StoredAccountMeta {
+            key: "slot-1".into(),
+            auth_method: AuthMethod::Oauth,
+            user_id: Some(1),
+            login: Some("alice".into()),
+        };
+        let meta2 = StoredAccountMeta {
+            key: "slot-2".into(),
+            auth_method: AuthMethod::ApiKey,
+            user_id: Some(2),
+            login: Some("bob".into()),
+        };
+        store
+            .save_account(&meta1, &StoredSecret::Tokens(tokens("iba_1", "ibr_1", 30)))
+            .unwrap();
+        store
+            .save_account(&meta2, &StoredSecret::ApiKey("ibk_bob".into()))
+            .unwrap();
+
+        let loaded = load_accounts_from(&base, None, store.clone());
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].session.auth_method(), AuthMethod::Oauth);
+        assert_eq!(loaded[1].session.auth_method(), AuthMethod::ApiKey);
+        assert_eq!(loaded[0].session.bearer().await.unwrap(), "iba_rotated");
+        assert_eq!(loaded[1].session.bearer().await.unwrap(), "ibk_bob");
+        assert_eq!(
+            store.load_secret("slot-1").unwrap(),
+            Some(StoredSecret::Tokens(rotated))
+        );
+        assert_eq!(
+            store.load_secret("slot-2").unwrap(),
+            Some(StoredSecret::ApiKey("ibk_bob".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn to_stored_secret_extracts_both_oauth_and_api_key() {
+        let base = Url::parse("http://127.0.0.1:1").unwrap();
+        let api_key = Session::from_api_key("ibk_123".into());
+        assert_eq!(
+            api_key.to_stored_secret().await,
+            Some(StoredSecret::ApiKey("ibk_123".into()))
+        );
+        let tok = tokens("iba_sec", "ibr_sec", 3600);
+        let oauth =
+            Session::load_from(&base, None, Arc::new(MemoryStore::with(tok.clone()))).unwrap();
+        assert_eq!(
+            oauth.to_stored_secret().await,
+            Some(StoredSecret::Tokens(tok))
+        );
     }
 }

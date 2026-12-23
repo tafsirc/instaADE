@@ -16,7 +16,7 @@ import {
 import type { Agent } from "./api";
 import { adeName, hasAde, localAde, onThisComputer, pairs, terminalApp } from "./ades";
 import type { Mode } from "./ades";
-import { AGENTS, agentKey, BUSY, copyText, isAsleep, isFree, openExternal, StateDot, stateLabel, thisComputer } from "./common";
+import { AGENTS, agentKey, BUSY, copyText, isAsleep, isFree, openExternal, sandboxScope, StateDot, stateLabel, thisComputer } from "./common";
 import type { AgentCache, OnAgentStatus, Run } from "./common";
 import { Check, Copy, Plus, Terminal } from "./icons";
 import claudeLogo from "./assets/agents/claude-code.svg";
@@ -108,7 +108,8 @@ function AgentRow({ id, running, agent, label, signedIn, run, onStatus }: AgentR
 type Ssh = { command: string } | { error: string } | null;
 
 export default function Details({ state, sandbox: s, run, mode, agents, onAgentStatus, onOpen, onConnect, onChooseRepo, onDelete }: Props) {
-  const free = isFree(s, state.tier);
+  const scope = sandboxScope(state, s);
+  const free = isFree(s, scope.tier);
   // Pairing and reconnect controls follow the selected ADE; the connection list shows every ADE.
   const ade = mode === "instabox" ? null : mode;
   const has = !!ade && hasAde(s, ade);
@@ -154,7 +155,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
     );
   };
 
-  const sleepKnown = state.sleepChoices.some((c) => c.seconds === s.autoSleep.seconds);
+  const sleepKnown = scope.sleepChoices.some((c) => c.seconds === s.autoSleep.seconds);
   const sleepValue = sleepPick !== null ? String(sleepPick) : sleepKnown ? String(s.autoSleep.seconds) : "current";
   const pickSleep = (v: number) => {
     setSleepPick(v);
@@ -174,6 +175,12 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                 <span>Status</span>
                 <span className="power-status-label"><StateDot state={s.state} /><span>{stateLabel(s.state)}</span></span>
               </div>
+              {state.accounts.length > 1 && (
+                <div className="group-row">
+                  <span>Workspace</span>
+                  <span className="small muted">{s.accountLogin ? `${s.accountLogin} · ${s.orgName}` : s.orgName}</span>
+                </div>
+              )}
               <div className="group-row">
                 <label htmlFor={sleepId}>Auto sleep</label>
                 <select id={sleepId} className="select" value={sleepValue} disabled={free} onChange={(e) => pickSleep(Number(e.target.value))}>
@@ -182,7 +189,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                       {s.autoSleep.label}
                     </option>
                   )}
-                  {state.sleepChoices.map((c) => (
+                  {scope.sleepChoices.map((c) => (
                     <option key={c.seconds} value={c.seconds}>
                       {c.label}
                     </option>
@@ -192,12 +199,12 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
               <div className="group-row">
                 <label htmlFor={sizeId}>Size</label>
                 <select id={sizeId} className="select" value={newSize} disabled={free} onChange={(e) => setNewSize(e.target.value)}>
-                  {!state.sizes.some((z) => z.label === s.size) && (
+                  {!scope.sizes.some((z) => z.label === s.size) && (
                     <option value={s.size} disabled>
                       {s.size}
                     </option>
                   )}
-                  {state.sizes.map((z) => (
+                  {scope.sizes.map((z) => (
                     <option key={z.label} value={z.label}>
                       {z.label}
                     </option>
@@ -214,7 +221,7 @@ export default function Details({ state, sandbox: s, run, mode, agents, onAgentS
                     <button
                       className="btn primary"
                       onClick={() => {
-                        const z = state.sizes.find((x) => x.label === newSize);
+                        const z = scope.sizes.find((x) => x.label === newSize);
                         if (!z) return;
                         const before = s.size;
                         setApplied(newSize);

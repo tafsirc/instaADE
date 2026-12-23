@@ -54,7 +54,13 @@ export function useMode(state: AppState | null) {
   const login = state?.login ?? null;
   // Picks of this run, so a pick holds even when the storage cannot be written.
   const [picks, setPicks] = useState<Record<string, Mode>>({});
-  const saved = login === null ? null : (picks[login] ?? savedMode(login));
+  const fallback =
+    state && state.accounts.length > 1
+      ? state.accounts
+          .map((a) => (a.login ? (picks[a.login] ?? savedMode(a.login)) : null))
+          .find((m): m is Mode => m !== null) ?? null
+      : null;
+  const saved = login === null ? null : (picks[login] ?? savedMode(login) ?? fallback);
   const inferred = state && login !== null && saved === null ? inferredMode(state) : null;
   const choose = useCallback(
     (mode: Mode) => {

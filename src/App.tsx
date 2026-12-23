@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { adeSwitched, connectSandbox, createSandbox, deleteSandbox, getState, hidePopover, onState, openInAde, openRepo, orbsRefresh, setScreen, toErrorView } from "./api";
+import { adeSwitched, cancelSignIn, connectSandbox, createSandbox, deleteSandbox, getState, hidePopover, onState, openInAde, openRepo, orbsRefresh, setScreen, toErrorView } from "./api";
 import AdePicker from "./AdePicker";
 import AmpOrbs, { OrbSandboxDetails, orbsProvider } from "./AmpOrbs";
 import type { Mode } from "./ades";
@@ -29,6 +29,7 @@ type View =
   | { name: "list" }
   | { name: "new" }
   | { name: "settings" }
+  | { name: "addAccount"; from: "list" | "settings" }
   | { name: "orbs" }
   | { name: "details"; id: string }
   | { name: "repos"; id: string; from: "list" | "details" };
@@ -233,7 +234,14 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     setSwitcher(false);
     setView(v);
   };
-  const back = () => go(current.name === "repos" && current.from === "details" ? { name: "details", id: current.id } : { name: "list" });
+  const back = () => {
+    if (current.name === "addAccount") {
+      if (state.signInCode) cancelSignIn().catch(() => {});
+      go({ name: current.from });
+      return;
+    }
+    go(current.name === "repos" && current.from === "details" ? { name: "details", id: current.id } : { name: "list" });
+  };
   /** Opens the repo picker of sandbox `id`, from the screen it shows on. */
   const chooseRepo = (id: string) => go({ name: "repos", id, from: current.name === "details" ? "details" : "list" });
   /** A repo picked: back to where the picker came from, where the step shows the clone. */
@@ -303,15 +311,18 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         ? "New sandbox"
         : current.name === "settings"
           ? "Settings"
-          : current.name === "orbs"
-            ? "Amp orbs"
-          : current.name === "repos"
-            ? `Choose a repo for ${sandbox?.name ?? ""}`
-            : (sandbox?.name ?? "");
+          : current.name === "addAccount"
+            ? "Add account"
+            : current.name === "orbs"
+              ? "Amp orbs"
+              : current.name === "repos"
+                ? `Choose a repo for ${sandbox?.name ?? ""}`
+                : (sandbox?.name ?? "");
+    const backLabel = current.name === "addAccount" && current.from === "settings" ? "Back to settings" : "Back to sandboxes";
     header = (
       // The bar drags the window, except on its Back button.
       <header className="top sub" data-tauri-drag-region="deep">
-        <button className="icon-btn hd" aria-label="Back to sandboxes" onClick={back}>
+        <button className="icon-btn hd" aria-label={backLabel} onClick={back}>
           <Back />
         </button>
         <span className="top-title">{title}</span>
@@ -338,8 +349,18 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     body = <AdePicker state={state} banners={banners} onContinue={pickMode} />;
   } else if (current.name === "new") {
     body = <NewSandbox state={state} run={run} mode={mode} onConnect={connect} onCreate={create} onBack={back} />;
+  } else if (current.name === "addAccount") {
+    body = (
+      <Setup
+        state={state}
+        run={run}
+        mode="add"
+        onDone={() => go({ name: current.from })}
+        onCancel={back}
+      />
+    );
   } else if (current.name === "settings") {
-    body = <Settings state={state} run={run} onOrbs={() => go({ name: "orbs" })} />;
+    body = <Settings state={state} run={run} onOrbs={() => go({ name: "orbs" })} onAddAccount={() => go({ name: "addAccount", from: "settings" })} />;
   } else if (current.name === "orbs") {
     body = <AmpOrbs state={state} run={run} />;
   } else if (current.name === "repos" && sandbox) {
@@ -375,6 +396,7 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
         menuFor={menu?.id ?? null}
         onNew={() => go({ name: "new" })}
         onSettings={() => go({ name: "settings" })}
+        onAddAccount={() => go({ name: "addAccount", from: "list" })}
         onOrbs={() => go({ name: "orbs" })}
         onOpen={open}
         onConnect={connect}

@@ -12,6 +12,8 @@ describe("AppState fixture", () => {
         "starting",
         "login",
         "signInCode",
+        "accounts",
+        "selectedAccountId",
         "orgs",
         "orgId",
         "tier",

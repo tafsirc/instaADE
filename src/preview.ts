@@ -1,7 +1,7 @@
 import fixture from "./fixtures/state.json";
 import type { Mode } from "./ades";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, ProgressView, ProviderStatus, SandboxView } from "./types";
+import type { AccountView, AdeId, AdeView, AppState, ErrorView, GitHubRepo, GithubView, NextStepView, OrbsView, OrgView, ProgressView, ProviderStatus, SandboxView } from "./types";
 
 const SIGNED_OUT: Omit<GithubView, "sandboxId"> = { status: "signedOut", login: null, code: null, url: null, copied: false, commitsAs: null, later: false };
 const SAMPLE_CODE = "4F2A-91BC";
@@ -188,6 +188,7 @@ async function previewGithubSignIn(id: string) {
 }
 
 function setSandbox(id: string, patch: Partial<SandboxView>) {
+  allSandboxes = allSandboxes.map((s) => (s.id === id ? { ...s, ...patch } : s));
   state = { ...state, sandboxes: state.sandboxes.map((s) => s.id === id ? { ...s, ...patch } : s) };
 }
 
@@ -231,16 +232,26 @@ function orbSandbox(id: string, name: string, sandboxState: SandboxView["state"]
     autoSleep: { seconds: 0, label: "Never" } };
 }
 
+function syncAccounts(s: AppState): AppState {
+  const paidOrgs: OrgView[] = s.orgs.map((o) =>
+    o.id === s.orgId ? { ...o, tier: s.tier, sizes: s.sizes, sleepChoices: s.sleepChoices, orbsAllowed: s.orbs.allowed } : o,
+  );
+  const accounts: AccountView[] = s.accounts.length
+    ? s.accounts.map((a, idx) => (idx === 0 ? { ...a, login: s.login, orgs: paidOrgs } : a))
+    : [];
+  return { ...s, orgs: paidOrgs, accounts };
+}
+
 function seededOrbs(s: AppState): AppState {
   const asked = query?.get("orbs");
-  if (!asked || asked === "free") return s;
+  if (!asked || asked === "free") return syncAccounts(s);
   const paid: AppState = {
     ...s, tier: "pro",
     sleepChoices: [...s.sleepChoices, { seconds: 0, label: "Never" }],
     sizes: [{ vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" }, { vcpus: 4, memMiB: 8192, label: "4 vCPU / 8 GB" }, { vcpus: 8, memMiB: 16384, label: "8 vCPU / 16 GB" }],
     orbs: { allowed: true, step: null, providerId: null, status: null },
   };
-  if (asked === "setup") return paid;
+  if (asked === "setup") return syncAccounts(paid);
   const provider = orbSandbox(ORBS_PROVIDER, "amp-orb-provider", "running", "ampOrbProvider", "2 vCPU / 4 GB");
   const orbs = asked === "connected"
     ? [
@@ -248,11 +259,11 @@ function seededOrbs(s: AppState): AppState {
       orbSandbox("preview-orb-2", "amp-81d07e00-0000-4000-8000-000000000002", "paused", "ampOrb", "8 vCPU / 16 GB"),
     ]
     : [];
-  return {
+  return syncAccounts({
     ...paid,
     sandboxes: [provider, ...orbs, ...paid.sandboxes],
     orbs: { ...paid.orbs, providerId: ORBS_PROVIDER, status: asked === "connected" ? ORBS_CONNECTED : ORBS_STATUS },
-  };
+  });
 }
 
 function setOrbs(patch: Partial<OrbsView>) {
@@ -299,6 +310,54 @@ async function previewOrbsRemove() {
 
 // After the constants above: the sample state needs them.
 state = seededOrbs(state);
+let allSandboxes: SandboxView[] = structuredClone(state.sandboxes);
+let extraAccounts = 0;
+
+function visibleSandboxes(selectedAccountId: string | null, orgId: string | null): SandboxView[] {
+  if (!selectedAccountId) return allSandboxes;
+  const byAccount = allSandboxes.filter((s) => s.accountId === selectedAccountId);
+  if (!orgId) return byAccount;
+  const byOrg = byAccount.filter((s) => s.orgId === orgId);
+  return byOrg.length > 0 || state.accounts.length > 1 ? byOrg : byAccount;
+}
+
+function applyScope(accountId: string | null, orgId: string | null) {
+  if (!accountId) {
+    const focus = state.accounts.find((a) => !a.expired);
+    const org = focus?.orgs[0];
+    state = {
+      ...state,
+      selectedAccountId: null,
+      orgId: null,
+      login: focus?.login ?? null,
+      orgs: focus?.orgs ?? [],
+      tier: org?.tier ?? "",
+      sizes: org?.sizes ?? state.sizes,
+      sleepChoices: org?.sleepChoices ?? state.sleepChoices,
+      snapshots: org?.snapshots ?? state.snapshots,
+      orbs: { ...state.orbs, allowed: org?.orbsAllowed ?? false },
+      sandboxes: visibleSandboxes(null, null),
+    };
+    return;
+  }
+  const acct = state.accounts.find((a) => a.id === accountId && !a.expired);
+  if (!acct) throw { kind: "other", message: "Unknown account" };
+  const org = orgId ? acct.orgs.find((o) => o.id === orgId) : acct.orgs[0];
+  if (orgId && !org) throw { kind: "other", message: "Unknown organization" };
+  state = {
+    ...state,
+    selectedAccountId: acct.id,
+    orgId: orgId ? org!.id : null,
+    login: acct.login,
+    orgs: acct.orgs,
+    tier: org?.tier ?? "",
+    sizes: org?.sizes ?? state.sizes,
+    sleepChoices: org?.sleepChoices ?? state.sleepChoices,
+    snapshots: org?.snapshots ?? state.snapshots,
+    orbs: { ...state.orbs, allowed: org?.orbsAllowed ?? false },
+    sandboxes: visibleSandboxes(acct.id, orgId),
+  };
+}
 
 // ---- a fake create: as the API lists them, the new sandbox comes last ----
 
@@ -308,6 +367,10 @@ let made = 0;
 
 async function previewCreate(args: Record<string, unknown>) {
   const ade = (args.ade as AdeId | undefined) ?? null;
+  const targetAccountId = (args.accountId as string | undefined) ?? state.selectedAccountId ?? state.accounts[0]?.id ?? "acc-1";
+  const targetAccount = state.accounts.find((a) => a.id === targetAccountId) ?? state.accounts[0];
+  const targetOrgId = (args.orgId as string | undefined) ?? state.orgId ?? targetAccount?.orgs[0]?.id ?? "org-me";
+  const targetOrg = targetAccount?.orgs.find((o) => o.id === targetOrgId) ?? targetAccount?.orgs[0];
   const wait = () => new Promise((r) => setTimeout(r, CREATE_STEP_MS));
   const step = (patch: Partial<ProgressView>) => {
     if (state.progress) state = { ...state, progress: { ...state.progress, ...patch } };
@@ -318,8 +381,22 @@ async function previewCreate(args: Record<string, unknown>) {
   await wait();
   const id = `preview-new-${++made}`;
   const size = `${args.vcpus} vCPU / ${Number(args.memMiB) / 1024} GB`;
-  const sandbox = { ...(fixture.sandboxes[2] as SandboxView), id, name: String(args.name), state: "creating", size, connected: false, ades: [], t3Version: null };
-  state = { ...state, sandboxes: [...state.sandboxes, sandbox as SandboxView] };
+  const sandbox: SandboxView = {
+    ...(fixture.sandboxes[2] as SandboxView),
+    id,
+    name: String(args.name),
+    state: "creating",
+    size,
+    connected: false,
+    ades: [],
+    t3Version: null,
+    accountId: targetAccount?.id ?? targetAccountId,
+    accountLogin: targetAccount?.login ?? state.login ?? null,
+    orgId: targetOrg?.id ?? targetOrgId,
+    orgName: targetOrg?.name ?? targetOrgId,
+  };
+  allSandboxes = [...allSandboxes, sandbox];
+  state = { ...state, sandboxes: visibleSandboxes(state.selectedAccountId, state.orgId) };
   step({ machineId: id });
   await wait();
   setSandbox(id, { state: "running" });
@@ -379,12 +456,76 @@ export async function invokePreview(command: string, args: Record<string, unknow
       throw { kind: "other", message: `Paradev needs git's name and email on ${name} for a session. ${fix}` };
     }
     case "ssh_command": return "ssh preview@example.invalid";
-    case "sign_in": state = { ...state, signedIn: true }; break;
+    case "sign_in": {
+      if (state.accounts.length === 0) {
+        const restored = syncAccounts({ ...fixture, login, orgs: fixture.orgs, sizes: state.sizes, sleepChoices: state.sleepChoices } as AppState).accounts;
+        state = { ...state, signedIn: true, accounts: restored, selectedAccountId: restored[0]?.id ?? null, orgId: restored[0]?.orgs[0]?.id ?? null };
+      } else {
+        const n = ++extraAccounts + 1;
+        const id = `acc-${n}`;
+        const accLogin = `user-${n}`;
+        const orgId = `org-${n}`;
+        const newAcct: AccountView = {
+          id,
+          login: accLogin,
+          authMethod: "oauth",
+          expired: false,
+          orgs: [{ id: orgId, name: accLogin, tier: "free", personal: true, sizes: fixture.sizes, sleepChoices: fixture.sleepChoices, snapshots: [], orbsAllowed: false }],
+        };
+        state = { ...state, signedIn: true, accounts: [...state.accounts, newAcct], signInCode: null, error: null };
+        applyScope(null, null);
+      }
+      break;
+    }
+    case "sign_in_api_key": {
+      const key = String(args.key ?? "").trim();
+      if (!key) throw { kind: "other", message: "Enter an API key" };
+      const n = ++extraAccounts + 1;
+      const id = `acc-key-${n}`;
+      const accLogin = `key-user-${n}`;
+      const orgId = `org-key-${n}`;
+      const newAcct: AccountView = {
+        id,
+        login: accLogin,
+        authMethod: "apiKey",
+        expired: false,
+        orgs: [{ id: orgId, name: accLogin, tier: "pro", personal: true, sizes: fixture.sizes, sleepChoices: fixture.sleepChoices, snapshots: [], orbsAllowed: false }],
+      };
+      state = { ...state, signedIn: true, accounts: [...state.accounts, newAcct], signInCode: null, error: null };
+      applyScope(null, null);
+      break;
+    }
+    case "cancel_sign_in":
+      state = { ...state, signInCode: null, error: null };
+      break;
+    case "sign_out_account": {
+      const id = String(args.id ?? "");
+      const remaining = state.accounts.filter((a) => a.id !== id);
+      if (remaining.length === 0) {
+        allSandboxes = [];
+        state = { ...state, signedIn: false, accounts: [], selectedAccountId: null, orgId: null, login: null, sandboxes: [], nextSteps: [], github: [] };
+      } else {
+        allSandboxes = allSandboxes.filter((s) => s.accountId !== id);
+        state = { ...state, accounts: remaining };
+        applyScope(null, null);
+      }
+      break;
+    }
     // The next steps belong to the account, as in the app.
-    case "sign_out": state = { ...state, signedIn: false, nextSteps: [], github: [] }; break;
+    case "sign_out":
+      state = { ...state, signedIn: false, accounts: [], selectedAccountId: null, orgId: null, nextSteps: [], github: [] };
+      break;
+    case "select_scope":
+      applyScope((args.accountId as string | null | undefined) ?? null, (args.orgId as string | null | undefined) ?? null);
+      break;
     case "switch_org": {
-      const org = state.orgs.find((o) => o.id === args.orgId);
-      if (org) state = { ...state, orgId: org.id, tier: org.tier };
+      const oid = String(args.orgId ?? "");
+      const owner = state.accounts.find((a) => !a.expired && a.orgs.some((o) => o.id === oid));
+      if (owner) applyScope(owner.id, oid);
+      else {
+        const org = state.orgs.find((o) => o.id === oid);
+        if (org) state = { ...state, orgId: org.id, tier: org.tier };
+      }
       break;
     }
     case "pause": patchSandbox({ state: "paused" }); break;
@@ -399,6 +540,7 @@ export async function invokePreview(command: string, args: Record<string, unknow
     }
     case "reinstall_t3": patchSandbox({ updatePending: false, t3Version: state.t3 }); break;
     case "delete":
+      allSandboxes = allSandboxes.filter((s) => s.id !== args.id);
       state = {
         ...state,
         sandboxes: state.sandboxes.filter((s) => s.id !== args.id),

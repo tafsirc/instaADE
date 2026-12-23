@@ -28,8 +28,11 @@ import {
   openInAde,
   openSession,
   pause,
+  selectScope,
   signIn,
+  signInApiKey,
   signOut,
+  signOutAccount,
 } from "./api";
 
 // Each test starts from the preview's own sample data: the next import of the preview module
@@ -233,6 +236,26 @@ test("preview: ?step=paradev-repo shows Paradev's one block on a new sandbox, wh
   }
 });
 
+test("preview: multi-account API key sign-in, All Accounts scope, and single-account sign-out work cleanly", async () => {
+  render(<App />);
+  await screen.findByText("dev-workspace");
+  await act(() => signInApiKey("ibk_preview_2"));
+  const picker = screen.getByRole("combobox", { name: "Workspace" });
+  expect(picker.textContent).toBe("All Accounts");
+  let state = await getState();
+  expect(state.accounts).toHaveLength(2);
+  expect(state.accounts[1].authMethod).toBe("apiKey");
+
+  await act(() => selectScope(state.accounts[1].id, null));
+  expect(picker.textContent).toBe(state.accounts[1].login ?? "");
+
+  await act(() => signOutAccount(state.accounts[1].id));
+  state = await getState();
+  expect(state.accounts).toHaveLength(1);
+  expect(state.selectedAccountId).toBeNull();
+  expect(picker.textContent).toBe("All Accounts");
+});
+
 test("preview: ?firstRun= shows each first-run screen, again at each load", async () => {
   const load = async (firstRun: string) => {
     cleanup();
@@ -269,4 +292,24 @@ test("preview: ?firstRun= shows each first-run screen, again at each load", asyn
   } finally {
     window.history.replaceState(null, "", "/");
   }
+});
+
+test("preview: multi-account API key sign-in, All Accounts scope, and single-account sign-out work cleanly", async () => {
+  render(<App />);
+  await screen.findByText("dev-workspace");
+  await act(() => signInApiKey("ibk_preview_2"));
+  const picker = screen.getByRole("combobox", { name: "Workspace" });
+  expect(picker.textContent).toBe("All Accounts");
+  let state = await getState();
+  expect(state.accounts).toHaveLength(2);
+  expect(state.accounts[1].authMethod).toBe("apiKey");
+
+  await act(() => selectScope(state.accounts[1].id, null));
+  expect(picker.textContent).toBe(state.accounts[1].login ?? "");
+
+  await act(() => signOutAccount(state.accounts[1].id));
+  state = await getState();
+  expect(state.accounts).toHaveLength(1);
+  expect(state.selectedAccountId).toBeNull();
+  expect(picker.textContent).toBe("All Accounts");
 });

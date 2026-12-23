@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { T3_DOWNLOAD_URL } from "./api";
 import fixture from "./fixtures/state.json";
 import { modeKey, tipKey } from "./mode";
-import type { AdeId, AdeView, AppState, AppView, GithubView, NextStepView, SandboxView, UpdateView } from "./types";
+import type { AdeId, AdeView, AppState, AppView, GithubView, NextStepView, OrgView, SandboxView, UpdateView } from "./types";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a), isTauri: () => true }));
@@ -19,24 +19,37 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import App from "./App";
 
-/** Typed literal: tsc checks every nested field against AppState. */
-const sample: AppState = {
-  signedIn: true,
-  starting: false,
-  login: "alex",
-  signInCode: null,
-  orgs: [{ id: "org-me", name: "org-me", tier: "free", personal: true }],
-  orgId: "org-me",
+const orgMe: OrgView = {
+  id: "org-me",
+  name: "org-me",
   tier: "free",
-  t3: "0.1.10",
-  ades: [{ id: "t3", name: "T3 Code", shortName: "T3", version: "0.1.10", downloadUrl: T3_DOWNLOAD_URL, app: null }],
-  sandboxes: [],
+  personal: true,
   sizes: [
     { vcpus: 2, memMiB: 4096, label: "2 vCPU / 4 GB" },
     { vcpus: 4, memMiB: 8192, label: "4 vCPU / 8 GB" },
   ],
   sleepChoices: [{ seconds: 1800, label: "After 30 min" }],
   snapshots: [{ id: "s1", name: "snap-s1" }],
+  orbsAllowed: false,
+};
+
+/** Typed literal: tsc checks every nested field against AppState. */
+const sample: AppState = {
+  signedIn: true,
+  starting: false,
+  login: "alex",
+  signInCode: null,
+  accounts: [{ id: "acc-1", login: "alex", authMethod: "oauth", expired: false, orgs: [orgMe] }],
+  selectedAccountId: "acc-1",
+  orgs: [orgMe],
+  orgId: "org-me",
+  tier: "free",
+  t3: "0.1.10",
+  ades: [{ id: "t3", name: "T3 Code", shortName: "T3", version: "0.1.10", downloadUrl: T3_DOWNLOAD_URL, app: null }],
+  sandboxes: [],
+  sizes: orgMe.sizes,
+  sleepChoices: orgMe.sleepChoices,
+  snapshots: orgMe.snapshots,
   mcp: { claudeCode: true, codex: false },
   progress: null,
   oldApp: null,
@@ -64,6 +77,10 @@ const box: SandboxView = {
   updatePending: false,
   desktopBehind: false,
   role: null,
+  accountId: "acc-1",
+  accountLogin: "alex",
+  orgId: "org-me",
+  orgName: "org-me",
 };
 
 type Answer = (args: Record<string, unknown>) => unknown;
@@ -72,7 +89,19 @@ type Answer = (args: Record<string, unknown>) => unknown;
 let shown: AppState = sample;
 
 function show(over: Partial<AppState>, sandboxes: Partial<SandboxView>[] = [], answers: Record<string, Answer> = {}) {
-  const state: AppState = { ...sample, ...over, sandboxes: sandboxes.map((s) => ({ ...box, ...s })) };
+  const mergedOrgs = over.orgs ?? sample.orgs;
+  const mergedAccounts =
+    over.accounts ??
+    sample.accounts.map((a, i) =>
+      i === 0 ? { ...a, login: over.login !== undefined ? over.login : a.login, orgs: mergedOrgs } : a,
+    );
+  const state: AppState = {
+    ...sample,
+    ...over,
+    orgs: mergedOrgs,
+    accounts: mergedAccounts,
+    sandboxes: sandboxes.map((s) => ({ ...box, ...s })),
+  };
   shown = state;
   invoke.mockImplementation((cmd: string, args: Record<string, unknown>) => {
     if (answers[cmd]) return Promise.resolve().then(() => answers[cmd](args));
@@ -204,21 +233,27 @@ test("a pending power action cannot be submitted twice and reports errors", asyn
 });
 
 test("the workspace footer switches the organization and opens the dashboard and settings", async () => {
-  show({ orgs: [...sample.orgs, { id: "org-team", name: "team", tier: "pro", personal: false }] }, [{}]);
+  show({ orgs: [...sample.orgs, { ...orgMe, id: "org-team", name: "team", tier: "pro", personal: false }] }, [{}]);
   const workspace = await screen.findByRole("combobox", { name: "Workspace" });
   expect(workspace.textContent).toBe("org-me");
   await userEvent.click(workspace);
   await userEvent.click(screen.getByRole("option", { name: "team" }));
-  expect(invoke).toHaveBeenCalledWith("switch_org", { orgId: "org-team" });
+  expect(invoke).toHaveBeenCalledWith("select_scope", { accountId: "acc-1", orgId: "org-team" });
   await userEvent.click(screen.getByRole("button", { name: "Open InstaBox dashboard" }));
   expect(invoke).toHaveBeenCalledWith("open_url", { url: "https://dashboard.instabox.sh/dashboard/machines" });
   await userEvent.click(screen.getByRole("button", { name: "Settings" }));
   expect(screen.getByRole("heading", { name: "Account" })).toBeTruthy();
 });
 
-test("one organization leaves the workspace picker disabled", async () => {
+test("one organization keeps the workspace picker enabled and offers All Accounts and Add account", async () => {
   show({}, [{}]);
-  expect(((await screen.findByRole("combobox", { name: "Workspace" })) as HTMLButtonElement).disabled).toBe(true);
+  const picker = (await screen.findByRole("combobox", { name: "Workspace" })) as HTMLButtonElement;
+  expect(picker.disabled).toBe(false);
+  await userEvent.click(picker);
+  expect(screen.getByRole("option", { name: "All Accounts" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "org-me" })).toBeTruthy();
+  await userEvent.click(screen.getByRole("option", { name: "Add account" }));
+  expect(screen.getByRole("heading", { name: "Add account" })).toBeTruthy();
 });
 
 test("clicking a row opens its details and Back returns to the list", async () => {
@@ -1009,7 +1044,7 @@ test("settings: account, the ADEs on this Mac and start at login", async () => {
   show(
     {
       ades: [t3Ade, { ...cmuxAde, version: null }, orcaAde, paradevAde],
-      orgs: [...sample.orgs, { id: "org-team", name: "team", tier: "pro", personal: false }],
+      orgs: [...sample.orgs, { ...orgMe, id: "org-team", name: "team", tier: "pro", personal: false }],
     },
     [{}],
   );
@@ -2957,4 +2992,229 @@ test("orb rows open their thread and offer no ADE, power or delete", async () =>
   expect(screen.getByText("Amp manages this sandbox")).toBeTruthy();
   expect(screen.getByText("Amp decides")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Delete sandbox|Install Amp/ })).toBeNull();
+});
+
+// ---- multi-account ----
+
+const acmeSizes = [
+  { vcpus: 4, memMiB: 8192, label: "4 vCPU / 8 GB" },
+  { vcpus: 8, memMiB: 16384, label: "8 vCPU / 16 GB" },
+];
+const acmeSleep = [
+  { seconds: 300, label: "After 5 min" },
+  { seconds: 1800, label: "After 30 min" },
+  { seconds: 0, label: "Never" },
+];
+const multiAccountsState = (): Partial<AppState> => ({
+  selectedAccountId: null,
+  orgId: null,
+  accounts: [
+    {
+      id: "acc-alex",
+      login: "alex",
+      authMethod: "oauth",
+      expired: false,
+      orgs: [
+        orgMe,
+        {
+          id: "org-acme",
+          name: "acme",
+          tier: "pro",
+          personal: false,
+          sizes: acmeSizes,
+          sleepChoices: acmeSleep,
+          snapshots: [{ id: "snap-acme", name: "acme-base" }],
+          orbsAllowed: true,
+        },
+      ],
+    },
+    {
+      id: "acc-sam",
+      login: "sam",
+      authMethod: "apiKey",
+      expired: false,
+      orgs: [
+        {
+          id: "org-sam",
+          name: "sam",
+          tier: "pro",
+          personal: true,
+          sizes: acmeSizes,
+          sleepChoices: acmeSleep,
+          snapshots: [{ id: "snap-sam", name: "sam-base" }],
+          orbsAllowed: true,
+        },
+      ],
+    },
+    {
+      id: "acc-expired",
+      login: "pat",
+      authMethod: "oauth",
+      expired: true,
+      orgs: [],
+    },
+  ],
+});
+
+test("sign-in screen supports collapsible API key login and cancelling device OAuth code", async () => {
+  show({ signedIn: false, login: null, accounts: [], selectedAccountId: null, signInCode: "WAIT-7777" });
+  expect(await screen.findByText("WAIT-7777")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(invoke).toHaveBeenCalledWith("cancel_sign_in");
+
+  await userEvent.click(screen.getByRole("button", { name: "Sign in with API key" }));
+  await userEvent.type(screen.getByLabelText("API key"), "ibk_secret_123");
+  await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(invoke).toHaveBeenCalledWith("sign_in_api_key", { key: "ibk_secret_123" });
+});
+
+test("footer dropdown shows All Accounts, nested workspaces, Add account, and sandbox account badges", async () => {
+  picked("t3");
+  show(
+    multiAccountsState(),
+    [
+      { id: "m1", name: "alex-box", accountId: "acc-alex", accountLogin: "alex", orgId: "org-me", orgName: "org-me", free: true },
+      { id: "m2", name: "sam-box", accountId: "acc-sam", accountLogin: "sam", orgId: "org-sam", orgName: "sam", free: false },
+    ],
+    {
+      select_scope: (args) => {
+        emit({
+          ...shown,
+          selectedAccountId: (args.accountId as string | null) ?? null,
+          orgId: (args.orgId as string | null) ?? null,
+        });
+      },
+    },
+  );
+  await screen.findByText("alex-box");
+  expect(within(rowOf("alex-box")).getByText("alex")).toBeTruthy();
+  expect(within(rowOf("sam-box")).getByText("sam")).toBeTruthy();
+
+  const picker = screen.getByRole("combobox", { name: "Workspace" });
+  expect(picker.textContent).toBe("All Accounts");
+  await userEvent.click(picker);
+  expect(screen.getByRole("option", { name: "alex (All)" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "acme" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "sam" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "pat" }).getAttribute("aria-disabled")).toBe("true");
+  expect(screen.getByRole("option", { name: "Add account" })).toBeTruthy();
+
+  await userEvent.click(screen.getByRole("option", { name: "acme" }));
+  expect(invoke).toHaveBeenCalledWith("select_scope", { accountId: "acc-alex", orgId: "org-acme" });
+  await waitFor(() => expect(picker.textContent).toBe("acme"));
+
+  await userEvent.click(picker);
+  await userEvent.click(screen.getByRole("option", { name: "alex (All)" }));
+  expect(invoke).toHaveBeenCalledWith("select_scope", { accountId: "acc-alex", orgId: null });
+  await waitFor(() => expect(picker.textContent).toBe("alex"));
+
+  await userEvent.click(picker);
+  await userEvent.click(screen.getByRole("option", { name: "All Accounts" }));
+  expect(invoke).toHaveBeenCalledWith("select_scope", { accountId: null, orgId: null });
+  await waitFor(() => expect(picker.textContent).toBe("All Accounts"));
+});
+
+test("single-account rows omit the account badge", async () => {
+  show({}, [{}]);
+  const row = await screen.findByText("dev-1").then(() => rowOf("dev-1"));
+  expect(row.querySelector(".sandbox-account-badge")).toBeNull();
+});
+
+test("New sandbox in All Accounts lets user pick Account and Workspace and updates limits dynamically", async () => {
+  picked("t3");
+  show(multiAccountsState(), []);
+  await userEvent.click(await screen.findByRole("button", { name: "New sandbox" }));
+  const accountSelect = screen.getByLabelText("Account") as HTMLSelectElement;
+  const workspaceSelect = screen.getByLabelText("Workspace") as HTMLSelectElement;
+  expect([...accountSelect.options].map((o) => o.textContent)).toEqual(["alex", "sam"]);
+  // Starts in alex / org-me (Free).
+  expect((screen.getByLabelText("Auto sleep") as HTMLSelectElement).disabled).toBe(true);
+
+  // Switch alex -> acme (Pro).
+  await userEvent.selectOptions(workspaceSelect, "org-acme");
+  expect((screen.getByLabelText("Auto sleep") as HTMLSelectElement).disabled).toBe(false);
+  expect(screen.getByRole("button", { name: "8 vCPU / 16 GB" })).toBeTruthy();
+
+  // Switch account to sam -> org-sam (Pro) and create.
+  await userEvent.selectOptions(accountSelect, "acc-sam");
+  await userEvent.click(screen.getByRole("button", { name: "8 vCPU / 16 GB" }));
+  await userEvent.click(screen.getByRole("button", { name: "Create sandbox" }));
+  expect(invoke).toHaveBeenCalledWith("create_sandbox", {
+    name: "dev-1",
+    snapshotId: undefined,
+    vcpus: 8,
+    memMiB: 16384,
+    autoSuspendAfterSeconds: 1800,
+    ade: "t3",
+    accountId: "acc-sam",
+    orgId: "org-sam",
+  });
+});
+
+test("Details and Menu resolve owning workspace tier/sizes in All Accounts mode even when focus workspace is free", async () => {
+  picked("t3");
+  show(multiAccountsState(), [
+    { id: "m2", name: "sam-box", accountId: "acc-sam", accountLogin: "sam", orgId: "org-sam", orgName: "sam", free: false, size: "4 vCPU / 8 GB" },
+  ]);
+  await screen.findByText("sam-box");
+  await openMenu("sam-box");
+  const resizeItem = screen.getByText("Resize").closest("button") as HTMLButtonElement;
+  expect(resizeItem.disabled).toBe(false);
+  await userEvent.keyboard("{Escape}");
+
+  await userEvent.click(screen.getByText("sam-box"));
+  expect((screen.getByLabelText("Size") as HTMLSelectElement).disabled).toBe(false);
+  expect((screen.getByLabelText("Auto sleep") as HTMLSelectElement).disabled).toBe(false);
+  expect(screen.getByRole("option", { name: "8 vCPU / 16 GB" })).toBeTruthy();
+  expect(screen.getByText("sam · sam")).toBeTruthy();
+});
+
+test("Settings lists multi-account badges, per-account sign-out, Add account, and Sign out all", async () => {
+  picked("t3");
+  show(multiAccountsState(), [], {
+    sign_in_api_key: () => Promise.resolve(),
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  expect(screen.getByRole("heading", { name: "Accounts" })).toBeTruthy();
+  expect(screen.getAllByText("OAuth")).toHaveLength(2);
+  expect(screen.getByText("API key")).toBeTruthy();
+  expect(screen.getByText("Expired")).toBeTruthy();
+
+  await userEvent.click(screen.getByRole("button", { name: "Sign out sam" }));
+  expect(invoke).toHaveBeenCalledWith("sign_out_account", { id: "acc-sam" });
+
+  await userEvent.click(screen.getByRole("button", { name: "Sign out all" }));
+  expect(invoke).toHaveBeenCalledWith("sign_out");
+
+  // Add account flow from Settings returns cleanly on completion and cancels OAuth on Back.
+  await userEvent.click(screen.getByRole("button", { name: "Add account" }));
+  expect(screen.getByRole("heading", { name: "Add account" })).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Sign in with API key" }));
+  await userEvent.type(screen.getByLabelText("API key"), "ibk_new");
+  await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(invoke).toHaveBeenCalledWith("sign_in_api_key", { key: "ibk_new" });
+  expect(await screen.findByRole("heading", { name: "Accounts" })).toBeTruthy();
+});
+
+test("Add account OAuth cancel does not auto-close the Add account view", async () => {
+  picked("t3");
+  let resolveSignIn!: () => void;
+  const { state } = show(multiAccountsState(), [], {
+    sign_in: () => new Promise<void>((r) => { resolveSignIn = r; }),
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  await userEvent.click(screen.getByRole("button", { name: "Add account" }));
+  await userEvent.click(screen.getByRole("button", { name: "Sign in with GitHub" }));
+  act(() => emit({ ...state, signInCode: "ADD-8888" }));
+  expect(screen.getByText("ADD-8888")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(invoke).toHaveBeenCalledWith("cancel_sign_in");
+  await act(async () => resolveSignIn());
+  expect(screen.getByRole("heading", { name: "Add account" })).toBeTruthy();
+
+  // Backing out with active signInCode cancels OAuth cleanly.
+  act(() => emit({ ...state, signInCode: "ADD-9999" }));
+  await userEvent.click(screen.getByRole("button", { name: "Back to settings" }));
+  expect(invoke).toHaveBeenCalledWith("cancel_sign_in");
+  expect(screen.getByRole("heading", { name: "Accounts" })).toBeTruthy();
 });
