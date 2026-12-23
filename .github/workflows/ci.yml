@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
@@ -99,4 +100,48 @@ jobs:
             src-tauri/target/release/bundle/appimage/*.AppImage
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/rpm/*.rpm
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: aarch64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: macos-${{ matrix.target }}
+      - run: bun install --frozen-lockfile
+      # No signing secrets in fork CI: build unsigned .app and .dmg artifacts.
+      - name: Build the unsigned macOS .app and .dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bun tauri build --target ${{ matrix.target }} --bundles app,dmg --no-sign
+          mkdir -p "$RUNNER_TEMP/macos"
+          apps=(src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app)
+          dmgs=(src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg)
+          if [ ${#apps[@]} -ne 1 ] || [ ${#dmgs[@]} -ne 1 ]; then
+            echo "expected one .app and one .dmg, found ${#apps[@]} and ${#dmgs[@]}" >&2
+            exit 1
+          fi
+          ditto -c -k --keepParent "${apps[0]}" "$RUNNER_TEMP/macos/InstaADE_${{ matrix.arch }}.app.zip"
+          cp "${dmgs[0]}" "$RUNNER_TEMP/macos/"
+      - name: Upload the macOS bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: instabox-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos/*
           if-no-files-found: error
