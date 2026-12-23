@@ -7,9 +7,9 @@ on:
 
 jobs:
   macos:
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     env:
-      MACOSX_DEPLOYMENT_TARGET: "27.0"
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
       RUSTFLAGS: "-C target-cpu=apple-m1"
     steps:
       - uses: actions/checkout@v4
@@ -17,10 +17,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: macos27-arm64
+          key: macos26-intel-arm64
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run test
@@ -36,7 +37,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           bun tauri build --target aarch64-apple-darwin --bundles dmg --no-sign \
-            --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false,"macOS":{"minimumSystemVersion":"27.0"}}}'
+            --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false,"macOS":{"minimumSystemVersion":"26.0"}}}'
           dmgs=(src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
           if [ ${#dmgs[@]} -ne 1 ]; then
             echo "expected one .dmg for aarch64-apple-darwin, found ${#dmgs[@]}" >&2
